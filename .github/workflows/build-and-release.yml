@@ -1,0 +1,84 @@
+name: 🦀 Build and Release AutoDocxGenerator (Pure Rust)
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*.*.*'
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build & Package Rust Release
+    runs-on: windows-latest
+
+    steps:
+      - name: 📥 Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: 🦀 Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: ⚡ Rust Cargo Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: 🚀 Build Release Binary (win-x64)
+        run: |
+          cargo build --release
+          New-Item -ItemType Directory -Force -Path ./publish | Out-Null
+          Copy-Item ./target/release/AutoDocxGenerator.exe ./publish/AutoDocxGenerator.exe -Force
+
+      - name: 🛠️ Install Inno Setup
+        run: choco install innosetup -y
+
+      - name: 🏗️ Compile Setup Installer (.exe)
+        run: |
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
+
+      - name: 📦 Archive Portable Executable
+        shell: pwsh
+        run: |
+          Compress-Archive -Path ./publish/AutoDocxGenerator.exe -DestinationPath ./AutoDocxGenerator-win-x64-Portable.zip
+
+      - name: 📤 Upload Build Artifacts (Actions)
+        uses: actions/upload-artifact@v4
+        with:
+          name: DokumentasiGambarGenerator-Rust-Release
+          path: |
+            ./setup_output/*.exe
+            ./AutoDocxGenerator-win-x64-Portable.zip
+          retention-days: 7
+
+      - name: 🏷️ Create GitHub Release & Upload Asset
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ./setup_output/*.exe
+            ./AutoDocxGenerator-win-x64-Portable.zip
+          name: Release ${{ github.ref_name }}
+          body: |
+            ## 🦀 Release Dokumentasi Gambar Auto Generator (${{ github.ref_name }}) — 100% Pure Rust
+
+            Aplikasi desktop native Windows murni berbasis Rust (`eframe`/`egui` + OpenGL `glow`) tanpa ketergantungan runtime `.NET` maupun `WebView2`.
+
+            ### 📦 Pilihan Unduhan:
+            - **`DokumentasiGambarGenerator-v1.0.1-Setup.exe`** ⭐ *(Disarankan)*: Setup Wizard resmi Windows (pintasan Start Menu, Desktop, dan pendaftaran Context Menu otomatis).
+            - **`AutoDocxGenerator-win-x64-Portable.zip`**: Versi Portable mandiri (1 file `.exe` langsung jalan tanpa instalasi).
+
+            ### 🌟 Fitur Utama:
+            - **100% Native Rust Tanpa Runtime Eksternal**: Biner `.exe` tunggal berukuran kecil & *cold-start* instan.
+            - **Windows Explorer Context Menu**: Klik-kanan banyak file gambar sekaligus $\rightarrow$ **"📄 Buat Dokumentasi DOCX"** secara *silent* di latar belakang.
+            - **Live Batch Grab & Drop + Auto-Scroll**: Geser urutan satu atau banyak gambar secara *real-time*.
+            - **Modal Pratinjau Resolusi Penuh**: Klik ikon `🔍` pada kartu gambar untuk zoom resolusi penuh (`←` / `→` / `Esc`).
+            - **Sistem Undo & Redo**: `Ctrl + Z` / `Ctrl + Y` hingga 50 langkah.
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,0 +1,51 @@
+[package]
+name = "auto-docx-generator"
+version = "1.0.1"
+edition = "2021"
+authors = ["Antigravity"]
+description = "Dokumentasi Gambar Auto Generator (100% Pure Native Rust)"
+license = "MIT"
+
+[[bin]]
+name = "AutoDocxGenerator"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.38.0", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
+egui = { version = "0.38.0", features = ["monochrome_emoji_fonts"] }
+epaint = { version = "0.38.0", default-features = false, features = ["color_fonts", "monochrome_emoji_fonts"] }
+rfd = "0.18.0"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "bmp", "webp"] }
+imagesize = "0.15.0"
+rayon = "1.12.0"
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56.0"
+windows-sys = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+    "Win32_System_Pipes",
+    "Win32_Storage_FileSystem",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+    "Win32_System_Console",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1.34"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

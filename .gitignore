@@ -1,0 +1,7 @@
+/target/
+/publish/
+/setup_output/
+*.pdb
+*.log
+*.docx
+Cargo.lock
