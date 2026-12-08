@@ -38,17 +38,15 @@ mod windows_impl {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
-        ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, WAIT_ABANDONED, WAIT_OBJECT_0,
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_PIPE_CONNECTED,
+        HANDLE, INVALID_HANDLE_VALUE, WAIT_ABANDONED, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_INBOUND;
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW,
         PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
-    use windows_sys::Win32::System::Threading::{
-        CreateMutexW, ReleaseMutex, WaitForSingleObject,
-    };
+    use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 
     // Use `Local\` session namespace so restricted Windows accounts never fail with ERROR_ACCESS_DENIED
     const MUTEX_NAME: &str = "Local\\AutoDocxGenerator_SingleInstance_Mutex";
@@ -229,10 +227,7 @@ mod windows_impl {
             }
         }
 
-        let raw_list = collected
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+        let raw_list = collected.lock().map(|g| g.clone()).unwrap_or_default();
 
         IpcOutcome::Primary(collect_image_paths(&raw_list))
     }

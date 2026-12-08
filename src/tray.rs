@@ -38,7 +38,8 @@ impl TrayNotifier {
 
     pub fn show_completion_and_wait(&mut self, output_path: &Path, total_images: usize) {
         #[cfg(windows)]
-        self.inner.show_completion_and_wait(output_path, total_images);
+        self.inner
+            .show_completion_and_wait(output_path, total_images);
         #[cfg(not(windows))]
         let _ = (output_path, total_images);
     }
@@ -191,7 +192,8 @@ mod windows_tray {
 
                 let mut hicon = owned_icon;
                 if hicon.is_null() {
-                    hicon = LoadIconW(hinstance, 1usize as *const u16);
+                    // Win32 encodes integer resource IDs in the pointer value.
+                    hicon = LoadIconW(hinstance, std::ptr::without_provenance(1));
                 }
                 if hicon.is_null() {
                     hicon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
@@ -231,7 +233,10 @@ mod windows_tray {
             copy_wide_fixed(&mut self.nid.szInfoTitle, "📄 Memproses Dokumentasi DOCX");
             copy_wide_fixed(
                 &mut self.nid.szInfo,
-                &format!("Sedang mengolah {} gambar di latar belakang...", total_images),
+                &format!(
+                    "Sedang mengolah {} gambar di latar belakang...",
+                    total_images
+                ),
             );
             unsafe {
                 Shell_NotifyIconW(NIM_MODIFY, &self.nid);
@@ -298,10 +303,7 @@ mod windows_tray {
 
             self.nid.uFlags = NIF_INFO;
             self.nid.dwInfoFlags = NIIF_ERROR;
-            copy_wide_fixed(
-                &mut self.nid.szInfoTitle,
-                "❌ Gagal Membuat Dokumen Word",
-            );
+            copy_wide_fixed(&mut self.nid.szInfoTitle, "❌ Gagal Membuat Dokumen Word");
             copy_wide_fixed(&mut self.nid.szInfo, message);
 
             unsafe {

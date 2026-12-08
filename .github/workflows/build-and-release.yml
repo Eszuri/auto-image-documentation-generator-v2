@@ -22,15 +22,25 @@ jobs:
       - name: 📥 Checkout Repository
         uses: actions/checkout@v4
 
-      - name: 🦀 Setup Rust Toolchain
+      - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: ⚡ Rust Cargo Cache
         uses: Swatinem/rust-cache@v2
 
+      - name: Check formatting and lint
+        run: |
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --locked --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: 🚀 Build Release Binary (win-x64)
         run: |
-          cargo build --release
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Force -Path ./publish | Out-Null
           Copy-Item ./target/release/AutoDocxGenerator.exe ./publish/AutoDocxGenerator.exe -Force
 

@@ -8,8 +8,8 @@ use crate::theme::{
 use egui::containers::scroll_area::{DragScroll, ScrollSource};
 use egui::style::ScrollAnimation;
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Id, Order, Pos2, Rect,
-    RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
+    Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Id, Order, Pos2, Rect, RichText,
+    Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 use std::collections::HashSet;
 
@@ -68,7 +68,9 @@ pub fn render_image_grid(
     drag: &mut GridDragState,
     input_blocked: bool,
 ) -> GridRenderResult {
-    if input_blocked && (drag.is_dragging || drag.pressed_card_id.is_some() || drag.pressed_zoom_id.is_some()) {
+    if input_blocked
+        && (drag.is_dragging || drag.pressed_card_id.is_some() || drag.pressed_zoom_id.is_some())
+    {
         drag.reset();
     }
 
@@ -185,8 +187,7 @@ pub fn render_image_grid(
                     let start_idx = row * cols;
                     let end_idx = (start_idx + cols).min(total_items);
 
-                    for idx in start_idx..end_idx {
-                        let item = &images[idx];
+                    for (idx, item) in images.iter().enumerate().take(end_idx).skip(start_idx) {
                         let card_id = Id::unique(("img_card", item.id));
                         let sense = if input_blocked {
                             Sense::hover()
@@ -515,10 +516,7 @@ fn live_reorder_batch(
         remaining.extend(ordered_dragged);
     }
 
-    let changed = remaining
-        .iter()
-        .map(|i| i.id)
-        .ne(before_ids.into_iter());
+    let changed = remaining.iter().map(|i| i.id).ne(before_ids);
     *images = remaining;
     changed
 }
@@ -710,7 +708,12 @@ fn paint_drag_cursor_badge(ctx: &egui::Context, pos: Pos2, count: usize, anchor_
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(egui::Margin::symmetric(10, 5))
                 .show(ui, |ui| {
-                    ui.label(RichText::new(label).size(11.5).strong().color(Color32::WHITE));
+                    ui.label(
+                        RichText::new(label)
+                            .size(11.5)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
                 });
         });
 }

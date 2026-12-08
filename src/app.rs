@@ -103,6 +103,7 @@ pub struct DocxApp {
     has_unexported_work: bool,
     recoverable_session: Option<SessionSnapshot>,
     pub allow_immediate_close: bool,
+    close_after_processing: bool,
 
     // Debounced disk persistence timestamps
     settings_dirty_at: Option<Instant>,
@@ -162,6 +163,7 @@ impl DocxApp {
             has_unexported_work: false,
             recoverable_session: None,
             allow_immediate_close: false,
+            close_after_processing: false,
             settings_dirty_at: None,
             session_dirty_at: None,
         };
@@ -210,6 +212,9 @@ impl DocxApp {
         ctx: &egui::Context,
         record_undo: bool,
     ) -> usize {
+        if self.is_processing {
+            return 0;
+        }
         let prev_images = self.images.clone();
         let selected_keys: HashSet<String> = snap
             .selected_paths
@@ -371,7 +376,9 @@ impl DocxApp {
             self.active_dialog = Some(AppDialog::Alert {
                 level: DialogLevel::Warning,
                 title: "Belum Ada Gambar".to_string(),
-                message: "Silakan tambahkan minimal 1 gambar terlebih dahulu sebelum menyimpan proyek.".to_string(),
+                message:
+                    "Silakan tambahkan minimal 1 gambar terlebih dahulu sebelum menyimpan proyek."
+                        .to_string(),
             });
             return;
         }
@@ -499,7 +506,7 @@ impl DocxApp {
         }
         self.grid_drag.reset();
         self.is_processing = true;
-        self.progress_pct.store(25, Ordering::Relaxed);
+        self.progress_pct.store(0, Ordering::Relaxed);
         self.cancel_flag.store(false, Ordering::Relaxed);
         self.status_text = format!(
             "Memuat proyek '{}'...",
@@ -511,12 +518,15 @@ impl DocxApp {
 
         let ctx_clone = ctx.clone();
         let progress_clone = Arc::clone(&self.progress_pct);
+        let cancel_clone = Arc::clone(&self.cancel_flag);
         let (tx, rx) = mpsc::channel();
         self.project_load_rx = Some(rx);
 
         std::thread::spawn(move || {
-            let res = load_project(&source_path);
-            progress_clone.store(100, Ordering::Relaxed);
+            let res = load_project(&source_path, &cancel_clone, |pct| {
+                progress_clone.store(pct, Ordering::Relaxed);
+                ctx_clone.request_repaint();
+            });
             let _ = tx.send(res);
             ctx_clone.request_repaint();
         });
@@ -629,10 +639,18 @@ impl DocxApp {
         }
     }
 
+    fn mark_document_settings_changed(&mut self) {
+        if !self.is_processing && !self.images.is_empty() {
+            self.has_unexported_work = true;
+            self.schedule_session_save();
+        }
+    }
+
     fn set_from_unit_value(&mut self, unit_val: f64) {
-        if !unit_val.is_finite() {
+        if self.is_processing || !unit_val.is_finite() {
             return;
         }
+        let previous_cm = self.dimension_cm;
         if self.selected_unit_index == 1 {
             let clean_in = ((unit_val * 100.0).round() / 100.0).clamp(0.20, 8.00);
             self.dimension_cm = (clean_in * 2.54).clamp(0.50, 20.32);
@@ -640,9 +658,15 @@ impl DocxApp {
             let clean_cm = ((unit_val * 100.0).round() / 100.0).clamp(0.50, 20.32);
             self.dimension_cm = clean_cm;
         }
+        if self.dimension_cm != previous_cm {
+            self.mark_document_settings_changed();
+        }
     }
 
     fn adjust_dimension(&mut self, delta_dir: f64) {
+        if self.is_processing {
+            return;
+        }
         let (min_v, max_v, step) = self.slider_limits();
         let raw_cur = self.current_unit_value();
         let shown = (raw_cur * 100.0).round() / 100.0;
@@ -665,20 +689,23 @@ impl DocxApp {
     }
 
     pub fn zoom_in(&mut self) {
-        if self.preview_columns > 1 {
+        if !self.is_processing && self.preview_columns > 1 {
             self.preview_columns -= 1;
             self.schedule_settings_save();
         }
     }
 
     pub fn zoom_out(&mut self) {
-        if self.preview_columns < 6 {
+        if !self.is_processing && self.preview_columns < 6 {
             self.preview_columns += 1;
             self.schedule_settings_save();
         }
     }
 
     pub fn set_preview_columns(&mut self, cols: usize) {
+        if self.is_processing {
+            return;
+        }
         let clamped = cols.clamp(1, 6);
         if self.preview_columns != clamped {
             self.preview_columns = clamped;
@@ -687,6 +714,9 @@ impl DocxApp {
     }
 
     pub fn save_state_for_undo(&mut self) {
+        if self.is_processing {
+            return;
+        }
         if self.undo_stack.len() >= MAX_UNDO_STEPS {
             self.undo_stack.pop_front();
         }
@@ -696,6 +726,9 @@ impl DocxApp {
     }
 
     pub fn push_explicit_undo_snapshot(&mut self, snapshot: Vec<ImageItem>) -> bool {
+        if self.is_processing {
+            return false;
+        }
         let unchanged = snapshot.len() == self.images.len()
             && snapshot
                 .iter()
@@ -745,6 +778,9 @@ impl DocxApp {
     }
 
     pub fn undo(&mut self) {
+        if self.is_processing {
+            return;
+        }
         let Some(prev) = self.undo_stack.pop_back() else {
             return;
         };
@@ -758,6 +794,9 @@ impl DocxApp {
     }
 
     pub fn redo(&mut self) {
+        if self.is_processing {
+            return;
+        }
         let Some(next) = self.redo_stack.pop() else {
             return;
         };
@@ -784,15 +823,16 @@ impl DocxApp {
     }
 
     pub fn sort_by_time(&mut self, descending: bool) {
-        if self.images.len() < 2 {
+        if self.is_processing || self.images.len() < 2 {
             return;
         }
 
         let snapshot = self.images.clone();
         if descending {
-            self.images.sort_by(|a, b| b.file_time.cmp(&a.file_time));
+            self.images
+                .sort_by_key(|item| std::cmp::Reverse(item.file_time));
         } else {
-            self.images.sort_by(|a, b| a.file_time.cmp(&b.file_time));
+            self.images.sort_by_key(|item| item.file_time);
         }
 
         if self.push_explicit_undo_snapshot(snapshot) {
@@ -852,6 +892,9 @@ impl DocxApp {
     }
 
     pub fn add_image_paths(&mut self, raw_paths: Vec<PathBuf>, ctx: &egui::Context) {
+        if self.is_processing {
+            return;
+        }
         let valid_paths = collect_image_paths(raw_paths);
         if valid_paths.is_empty() {
             self.status_text = "Tidak ada file gambar baru yang ditemukan.".to_string();
@@ -949,6 +992,9 @@ impl DocxApp {
     }
 
     pub fn remove_selected(&mut self) {
+        if self.is_processing {
+            return;
+        }
         let selected_indices: Vec<usize> = self
             .images
             .iter()
@@ -989,7 +1035,7 @@ impl DocxApp {
     }
 
     pub fn clear_all(&mut self) {
-        if self.images.is_empty() {
+        if self.is_processing || self.images.is_empty() {
             return;
         }
         self.save_state_for_undo();
@@ -1004,6 +1050,9 @@ impl DocxApp {
     }
 
     pub fn move_up(&mut self) {
+        if self.is_processing {
+            return;
+        }
         let selected_ids: Vec<u64> = self
             .images
             .iter()
@@ -1044,6 +1093,9 @@ impl DocxApp {
     }
 
     pub fn move_down(&mut self) {
+        if self.is_processing {
+            return;
+        }
         let selected_ids: Vec<u64> = self
             .images
             .iter()
@@ -1123,12 +1175,14 @@ impl DocxApp {
     }
 
     pub fn toggle_context_menu(&mut self) {
+        if self.is_processing {
+            return;
+        }
         self.grid_drag.reset();
         if self.is_context_menu_registered {
             if registry::unregister_context_menu() {
                 self.is_context_menu_registered = false;
-                self.status_text =
-                    "Menu klik-kanan Windows Explorer berhasil dihapus.".to_string();
+                self.status_text = "Menu klik-kanan Windows Explorer berhasil dihapus.".to_string();
                 self.active_dialog = Some(AppDialog::Alert {
                     level: DialogLevel::Info,
                     title: "Menu Klik-Kanan Dihapus".to_string(),
@@ -1143,8 +1197,7 @@ impl DocxApp {
             }
         } else if registry::register_context_menu() {
             self.is_context_menu_registered = true;
-            self.status_text =
-                "Menu klik-kanan Windows Explorer berhasil didaftarkan!".to_string();
+            self.status_text = "Menu klik-kanan Windows Explorer berhasil didaftarkan!".to_string();
             self.active_dialog = Some(AppDialog::Alert {
                 level: DialogLevel::Success,
                 title: "Menu Klik-Kanan Aktif".to_string(),
@@ -1160,7 +1213,7 @@ impl DocxApp {
     }
 
     pub fn start_generate_docx(&mut self, ctx: &egui::Context) {
-        if self.is_processing {
+        if self.is_processing || self.file_dialog_rx.is_some() {
             return;
         }
         self.grid_drag.reset();
@@ -1274,13 +1327,77 @@ impl DocxApp {
         self.open_preview_modal(next_id, ctx);
     }
 
+    pub fn cancel_and_close(&mut self, ctx: &egui::Context) {
+        self.active_dialog = None;
+        if self.is_processing {
+            self.close_after_processing = true;
+            self.cancel_flag.store(true, Ordering::SeqCst);
+            self.status_text = "Membatalkan proses sebelum menutup aplikasi...".to_string();
+            ctx.request_repaint();
+        } else {
+            self.allow_immediate_close = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
+
+    fn finish_processing(&mut self, ctx: &egui::Context) -> bool {
+        self.is_processing = false;
+        self.cancel_flag.store(false, Ordering::SeqCst);
+        self.grid_drag.reset();
+        if matches!(
+            self.active_dialog,
+            Some(AppDialog::ConfirmCloseWhileProcessing)
+        ) {
+            self.active_dialog = None;
+        }
+        if self.close_after_processing {
+            self.close_after_processing = false;
+            self.active_dialog = None;
+            self.allow_immediate_close = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return true;
+        }
+        false
+    }
+
+    fn rebase_project_image_paths(&mut self, target_path: &Path, new_paths: &[(u64, PathBuf)]) {
+        let target_images_dir = target_path.join("images");
+        let paths_by_id: HashMap<_, _> = new_paths.iter().map(|(id, path)| (*id, path)).collect();
+        let mut missing_relocations = HashMap::new();
+        let mut updated_any = false;
+        for item in &mut self.images {
+            let Some(&new_path) = paths_by_id.get(&item.id) else {
+                continue;
+            };
+            let missing = !item.file_path.is_file();
+            if (missing || item.file_path.starts_with(&target_images_dir))
+                && item.file_path != *new_path
+            {
+                if missing {
+                    missing_relocations.insert(item.id, (item.file_path.clone(), new_path.clone()));
+                }
+                item.file_path = new_path.clone();
+                updated_any = true;
+            }
+        }
+        // Retained generations keep history valid; only repair references to missing originals.
+        for snapshot in self.undo_stack.iter_mut().chain(self.redo_stack.iter_mut()) {
+            for item in snapshot {
+                if let Some((old_path, new_path)) = missing_relocations.get(&item.id) {
+                    if item.file_path == *old_path {
+                        item.file_path = new_path.clone();
+                    }
+                }
+            }
+        }
+        if updated_any {
+            self.persist_live_session();
+        }
+    }
+
     fn poll_background_channels(&mut self, ctx: &egui::Context) {
         while let Ok((id, color_img)) = self.thumb_rx.try_recv() {
-            let tex = ctx.load_texture(
-                format!("thumb_{}", id),
-                color_img,
-                TextureOptions::LINEAR,
-            );
+            let tex = ctx.load_texture(format!("thumb_{}", id), color_img, TextureOptions::LINEAR);
             self.thumbnail_cache.insert(id, tex.clone());
             if let Some(item) = self.images.iter_mut().find(|i| i.id == id) {
                 item.thumbnail = Some(tex);
@@ -1291,17 +1408,14 @@ impl DocxApp {
             if self.preview_modal_id == Some(id) {
                 self.is_preview_loading = false;
                 self.preview_full_tex = img_opt.map(|img| {
-                    ctx.load_texture(
-                        format!("full_preview_{}", id),
-                        img,
-                        TextureOptions::LINEAR,
-                    )
+                    ctx.load_texture(format!("full_preview_{}", id), img, TextureOptions::LINEAR)
                 });
             }
         }
 
         if let Some(rx) = self.file_dialog_rx.take() {
             match rx.try_recv() {
+                Ok(_) if self.is_processing => {}
                 Ok(outcome) => match outcome {
                     FileDialogOutcome::AddFiles(files) => {
                         if files.len() == 1 {
@@ -1352,120 +1466,100 @@ impl DocxApp {
             }
         }
 
-        if let Some(ref rx) = self.gen_rx {
-            if let Ok(outcome) = rx.try_recv() {
-                self.is_processing = false;
-                self.gen_rx = None;
-                self.grid_drag.reset();
-                if matches!(
-                    self.active_dialog,
-                    Some(AppDialog::ConfirmCloseWhileProcessing)
-                ) {
-                    self.active_dialog = None;
+        if let Some(result) = poll_worker_result(&mut self.gen_rx) {
+            let outcome = result.unwrap_or_else(|_| {
+                Err(DocxError::Io(
+                    "Proses ekspor berhenti tanpa mengirim hasil.".to_string(),
+                ))
+            });
+            if self.finish_processing(ctx) {
+                return;
+            }
+            match outcome {
+                Ok((path, count)) => {
+                    self.has_unexported_work = false;
+                    self.persist_live_session();
+                    self.progress_pct.store(100, Ordering::Relaxed);
+                    self.status_text = format!(
+                        "Selesai! Berhasil menyimpan file .docx di: {}",
+                        path.to_string_lossy()
+                    );
+                    self.active_dialog = Some(AppDialog::ExportSuccess { path, count });
                 }
-                match outcome {
-                    Ok((path, count)) => {
-                        self.has_unexported_work = false;
-                        self.persist_live_session();
-                        self.progress_pct.store(100, Ordering::Relaxed);
-                        self.status_text = format!(
-                            "Selesai! Berhasil menyimpan file .docx di: {}",
-                            path.to_string_lossy()
-                        );
-                        self.active_dialog = Some(AppDialog::ExportSuccess { path, count });
-                    }
-                    Err(DocxError::Cancelled) => {
-                        self.status_text = "Proses dibatalkan oleh pengguna.".to_string();
-                    }
-                    Err(DocxError::Io(msg)) => {
-                        self.status_text = format!("Terjadi kesalahan: {}", msg);
-                        self.active_dialog = Some(AppDialog::Alert {
-                            level: DialogLevel::Error,
-                            title: "Gagal Membuat Dokumen".to_string(),
-                            message: format!("Gagal membuat dokumen Word:\n{}", msg),
-                        });
-                    }
+                Err(DocxError::Cancelled) => {
+                    self.status_text = "Proses dibatalkan oleh pengguna.".to_string();
+                }
+                Err(DocxError::Io(msg)) => {
+                    self.status_text = format!("Terjadi kesalahan: {}", msg);
+                    self.active_dialog = Some(AppDialog::Alert {
+                        level: DialogLevel::Error,
+                        title: "Gagal Membuat Dokumen".to_string(),
+                        message: format!("Gagal membuat dokumen Word:\n{}", msg),
+                    });
                 }
             }
         }
 
-        if let Some(ref rx) = self.project_save_rx {
-            if let Ok(outcome) = rx.try_recv() {
-                self.is_processing = false;
-                self.project_save_rx = None;
-                self.grid_drag.reset();
-                if matches!(
-                    self.active_dialog,
-                    Some(AppDialog::ConfirmCloseWhileProcessing)
-                ) {
-                    self.active_dialog = None;
+        if let Some(result) = poll_worker_result(&mut self.project_save_rx) {
+            let outcome = result.unwrap_or_else(|_| {
+                Err(ProjectError::Io(
+                    "Proses penyimpanan berhenti tanpa mengirim hasil.".to_string(),
+                ))
+            });
+            if self.finish_processing(ctx) {
+                return;
+            }
+            match outcome {
+                Ok(summary) => {
+                    self.progress_pct.store(100, Ordering::Relaxed);
+                    if let Some(ref new_paths) = summary.relocated_paths {
+                        self.rebase_project_image_paths(&summary.target_path, new_paths);
+                    }
+                    self.status_text =
+                        format!("Proyek disimpan — {}", format_compression_report(&summary));
+                    self.active_dialog = Some(AppDialog::ProjectSaveSuccess(summary));
                 }
-                match outcome {
-                    Ok(summary) => {
-                        self.progress_pct.store(100, Ordering::Relaxed);
-                        // If Mode 2 overwrote an active project folder, keep in-memory paths pointed at the valid new files
-                        if let Some(ref new_paths) = summary.relocated_paths {
-                            let target_images_dir = summary.target_path.join("images");
-                            if new_paths.len() == self.images.len() {
-                                let mut updated_any = false;
-                                for (item, np) in self.images.iter_mut().zip(new_paths.iter()) {
-                                    if item.file_path.starts_with(&target_images_dir)
-                                        || !item.file_path.is_file()
-                                    {
-                                        item.file_path = np.clone();
-                                        updated_any = true;
-                                    }
-                                }
-                                if updated_any {
-                                    self.persist_live_session();
-                                }
-                            }
-                        }
-                        self.status_text =
-                            format!("Proyek disimpan — {}", format_compression_report(&summary));
-                        self.active_dialog = Some(AppDialog::ProjectSaveSuccess(summary));
-                    }
-                    Err(ProjectError::Cancelled) => {
-                        self.status_text = "Penyimpanan proyek dibatalkan.".to_string();
-                    }
-                    Err(ProjectError::Io(msg)) => {
-                        self.status_text = format!("Gagal menyimpan proyek: {}", msg);
-                        self.active_dialog = Some(AppDialog::Alert {
-                            level: DialogLevel::Error,
-                            title: "Gagal Menyimpan Proyek".to_string(),
-                            message: msg,
-                        });
-                    }
+                Err(ProjectError::Cancelled) => {
+                    self.status_text = "Penyimpanan proyek dibatalkan.".to_string();
+                }
+                Err(ProjectError::Io(msg)) => {
+                    self.status_text = format!("Gagal menyimpan proyek: {}", msg);
+                    self.active_dialog = Some(AppDialog::Alert {
+                        level: DialogLevel::Error,
+                        title: "Gagal Menyimpan Proyek".to_string(),
+                        message: msg,
+                    });
                 }
             }
         }
 
-        if let Some(ref rx) = self.project_load_rx {
-            if let Ok(outcome) = rx.try_recv() {
-                self.is_processing = false;
-                self.project_load_rx = None;
-                self.grid_drag.reset();
-                if matches!(
-                    self.active_dialog,
-                    Some(AppDialog::ConfirmCloseWhileProcessing)
-                ) {
-                    self.active_dialog = None;
+        if let Some(result) = poll_worker_result(&mut self.project_load_rx) {
+            let outcome = result.unwrap_or_else(|_| {
+                Err(ProjectError::Io(
+                    "Proses pemuatan berhenti tanpa mengirim hasil.".to_string(),
+                ))
+            });
+            let cancelled = self.cancel_flag.load(Ordering::SeqCst);
+            if self.finish_processing(ctx) {
+                return;
+            }
+            match outcome {
+                Ok(_) if cancelled => {
+                    self.status_text = "Pemuatan proyek dibatalkan.".to_string();
                 }
-                match outcome {
-                    Ok(loaded_data) => {
-                        self.apply_loaded_project(loaded_data, ctx);
-                    }
-                    Err(ProjectError::Cancelled) => {
-                        self.status_text = "Pemuatan proyek dibatalkan.".to_string();
-                    }
-                    Err(ProjectError::Io(msg)) => {
-                        self.status_text = format!("Gagal memuat proyek: {}", msg);
-                        self.active_dialog = Some(AppDialog::Alert {
-                            level: DialogLevel::Error,
-                            title: "Gagal Memuat Proyek".to_string(),
-                            message: msg,
-                        });
-                    }
+                Ok(loaded_data) => {
+                    self.apply_loaded_project(loaded_data, ctx);
+                }
+                Err(ProjectError::Cancelled) => {
+                    self.status_text = "Pemuatan proyek dibatalkan.".to_string();
+                }
+                Err(ProjectError::Io(msg)) => {
+                    self.status_text = format!("Gagal memuat proyek: {}", msg);
+                    self.active_dialog = Some(AppDialog::Alert {
+                        level: DialogLevel::Error,
+                        title: "Gagal Memuat Proyek".to_string(),
+                        message: msg,
+                    });
                 }
             }
         }
@@ -1489,11 +1583,12 @@ impl DocxApp {
                 .filter(|p| !p.as_os_str().is_empty())
                 .collect()
         });
-        if !dropped_paths.is_empty() && self.active_dialog.is_none() && !self.is_processing {
-            if let Some(proj_target) = dropped_paths
-                .iter()
-                .find_map(|p| detect_project_target(p))
-            {
+        if !dropped_paths.is_empty()
+            && self.active_dialog.is_none()
+            && self.file_dialog_rx.is_none()
+            && !self.is_processing
+        {
+            if let Some(proj_target) = dropped_paths.iter().find_map(|p| detect_project_target(p)) {
                 self.start_load_project(proj_target, ctx);
                 return;
             }
@@ -1516,6 +1611,13 @@ impl DocxApp {
                 self.step_preview_modal(-1, ctx);
             } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight)) {
                 self.step_preview_modal(1, ctx);
+            }
+            return;
+        }
+
+        if self.is_processing {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1)) {
+                self.is_shortcuts_open = true;
             }
             return;
         }
@@ -1854,6 +1956,7 @@ impl DocxApp {
                             ui.set_width(ui.available_width());
                             let inner_clip = ui.clip_rect();
 
+                            ui.add_enabled_ui(!busy, |ui| {
                             ui.label(
                                 RichText::new("⚙ Pengaturan Dokumen")
                                     .size(15.0)
@@ -1888,6 +1991,7 @@ impl DocxApp {
                                 });
                             mark_interactive(&cb_dim.response, hit_interactive);
                             if self.selected_dimension_mode_index != prev_dim_mode {
+                                self.mark_document_settings_changed();
                                 self.persist_settings();
                             }
                             ui.add_space(8.0);
@@ -2051,6 +2155,7 @@ impl DocxApp {
                                 });
                             mark_interactive(&cb_layout.response, hit_interactive);
                             if self.selected_layout_index != prev_layout {
+                                self.mark_document_settings_changed();
                                 self.persist_settings();
                             }
                             ui.add_space(8.0);
@@ -2084,6 +2189,7 @@ impl DocxApp {
                                 });
                             mark_interactive(&cb_margin.response, hit_interactive);
                             if self.selected_margin_index != prev_margin {
+                                self.mark_document_settings_changed();
                                 self.persist_settings();
                             }
 
@@ -2177,6 +2283,7 @@ impl DocxApp {
                             if ctx_btn.clicked() {
                                 self.toggle_context_menu();
                             }
+                            });
                             ui.add_space(8.0);
 
                             // 8. Generate CTA Button
@@ -2185,7 +2292,7 @@ impl DocxApp {
                                 "btn_generate_docx",
                                 "✨ Buat Dokumen Word (.docx)",
                                 Vec2::new(ui.available_width(), 44.0),
-                                !self.is_processing,
+                                !busy,
                             )
                             .on_hover_text("Ekspor ke Dokumen Word (Ctrl+S)");
                             mark_interactive(&gen_btn, hit_interactive);
@@ -2221,12 +2328,7 @@ impl DocxApp {
             });
     }
 
-    fn render_main_area(
-        &mut self,
-        ui: &mut Ui,
-        input_blocked: bool,
-        hit_interactive: &mut bool,
-    ) {
+    fn render_main_area(&mut self, ui: &mut Ui, input_blocked: bool, hit_interactive: &mut bool) {
         let ctx = ui.ctx().clone();
         let busy = self.file_dialog_rx.is_some() || self.is_processing;
 
@@ -2468,7 +2570,7 @@ impl DocxApp {
                                         "btn_dismiss_rec",
                                         "✕ Abaikan",
                                         Vec2::new(78.0, 26.0),
-                                        true,
+                                        !busy,
                                         None,
                                     );
                                     mark_interactive(&btn_dismiss, hit_interactive);
@@ -2481,7 +2583,7 @@ impl DocxApp {
                                         "btn_restore_rec",
                                         "🔄 Pulihkan Sesi",
                                         Vec2::new(126.0, 26.0),
-                                        true,
+                                        !busy,
                                     );
                                     mark_interactive(&btn_restore, hit_interactive);
                                     if btn_restore.clicked() {
@@ -2567,23 +2669,30 @@ impl DocxApp {
     }
 }
 
+fn poll_worker_result<T>(rx: &mut Option<Receiver<T>>) -> Option<Result<T, mpsc::TryRecvError>> {
+    let outcome = rx.as_ref()?.try_recv();
+    if matches!(outcome, Err(mpsc::TryRecvError::Empty)) {
+        return None;
+    }
+    *rx = None;
+    Some(outcome)
+}
+
 fn is_bundled_project_image_path(path: &Path, cache_root: &Path) -> bool {
     if path.starts_with(cache_root) {
         return true;
     }
-    path.parent()
-        .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("images"))
-        .and_then(|p| p.parent())
-        .map(|proj_dir| proj_dir.join(FOLDER_CONFIG_FILENAME).is_file())
-        .unwrap_or(false)
+    path.ancestors().skip(1).take(2).any(|p| {
+        p.file_name().and_then(|n| n.to_str()) == Some("images")
+            && p.parent()
+                .map(|proj_dir| proj_dir.join(FOLDER_CONFIG_FILENAME).is_file())
+                .unwrap_or(false)
+    })
 }
 
 fn strip_order_prefix(name: &str) -> &str {
     let bytes = name.as_bytes();
-    if bytes.len() > 5
-        && bytes[0..4].iter().all(|b| b.is_ascii_digit())
-        && bytes[4] == b'_'
-    {
+    if bytes.len() > 5 && bytes[0..4].iter().all(|b| b.is_ascii_digit()) && bytes[4] == b'_' {
         &name[5..]
     } else {
         name
@@ -2607,10 +2716,15 @@ impl eframe::App for DocxApp {
             && !is_os_shutdown_requested()
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.active_dialog = Some(AppDialog::ConfirmCloseWhileProcessing);
+            if !self.close_after_processing {
+                self.active_dialog = Some(AppDialog::ConfirmCloseWhileProcessing);
+            }
         }
 
         self.poll_background_channels(&ctx);
+        if self.allow_immediate_close {
+            return;
+        }
         self.handle_shortcuts_and_drops(&ctx);
         self.flush_pending_persistence(&ctx, false);
 
@@ -2644,6 +2758,9 @@ impl eframe::App for DocxApp {
         render_preview_modal(self, &ctx);
         render_shortcuts_modal(self, &ctx);
         render_app_dialog(self, &ctx);
+        if self.is_processing {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

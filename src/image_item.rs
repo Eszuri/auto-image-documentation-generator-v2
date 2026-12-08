@@ -95,7 +95,9 @@ pub fn probe_dimensions(path: &Path) -> (u32, u32) {
     (800, 600)
 }
 
-pub fn decode_oriented_image(path: &Path) -> Result<(DynamicImage, Orientation, Option<image::ImageFormat>), String> {
+pub fn decode_oriented_image(
+    path: &Path,
+) -> Result<(DynamicImage, Orientation, Option<image::ImageFormat>), String> {
     let reader = ImageReader::open(path)
         .map_err(|e| e.to_string())?
         .with_guessed_format()
@@ -174,12 +176,13 @@ pub fn spawn_thumbnail_jobs(
     }
 
     std::thread::spawn(move || {
-        jobs.into_par_iter().for_each_with(tx, |sender, (id, path)| {
-            if let Some(color_img) = decode_scaled_color_image(&path, THUMBNAIL_MAX_WIDTH) {
-                let _ = sender.send((id, color_img));
-                ctx.request_repaint();
-            }
-        });
+        jobs.into_par_iter()
+            .for_each_with(tx, |sender, (id, path)| {
+                if let Some(color_img) = decode_scaled_color_image(&path, THUMBNAIL_MAX_WIDTH) {
+                    let _ = sender.send((id, color_img));
+                    ctx.request_repaint();
+                }
+            });
     });
 }
 
@@ -257,9 +260,7 @@ fn natural_cmp_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
         ia += ca.len_utf8();
         ib += cb.len_utf8();
 
-        let ord = ca
-            .to_lowercase()
-            .cmp(cb.to_lowercase());
+        let ord = ca.to_lowercase().cmp(cb.to_lowercase());
         if ord != Ordering::Equal {
             return ord;
         }

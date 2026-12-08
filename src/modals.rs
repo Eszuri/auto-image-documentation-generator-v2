@@ -11,10 +11,9 @@ use crate::tray::reveal_in_explorer;
 use egui::{
     Align, Align2, Color32, Context, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Id, Key,
     Layout, Margin, Modal, Modifiers, Pos2, Rect, RichText, Sense, Shadow, Stroke, StrokeKind, Ui,
-    Vec2, ViewportCommand,
+    Vec2,
 };
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DialogLevel {
@@ -242,7 +241,7 @@ pub fn render_app_dialog(app: &mut DocxApp, ctx: &Context) {
                         ProjectSaveMode::FullCompressed,
                         "save_opt_compressed",
                         "🗜 3. Lengkap + Compress — Arsip Custom Terkompresi (.adgp)",
-                        "Mengompresi konfigurasi + seluruh gambar ke 1 file custom (.adgp) berukuran jauh lebih kecil (kompresi tertinggi tanpa merusak resolusi asli gambar).",
+                        "Menyimpan konfigurasi dan gambar dalam arsip .adgp dengan dimensi piksel asli tetap, tetapi kompresi JPEG dapat mengurangi kualitas gambar.",
                     ),
                 ];
 
@@ -558,10 +557,7 @@ pub fn render_app_dialog(app: &mut DocxApp, ctx: &Context) {
         });
 
     if confirm_abort_and_close {
-        app.active_dialog = None;
-        app.cancel_flag.store(true, Ordering::SeqCst);
-        app.allow_immediate_close = true;
-        ctx.send_viewport_cmd(ViewportCommand::Close);
+        app.cancel_and_close(ctx);
         return;
     }
 
@@ -620,11 +616,8 @@ fn save_mode_option_card(
                 let center = radio_rect.center();
                 if selected {
                     ui.painter().circle_filled(center, 8.0, ACCENT_BLUE);
-                    ui.painter().circle_stroke(
-                        center,
-                        8.0,
-                        Stroke::new(1.5, ACCENT_BLUE_BRIGHT),
-                    );
+                    ui.painter()
+                        .circle_stroke(center, 8.0, Stroke::new(1.5, ACCENT_BLUE_BRIGHT));
                     ui.painter().circle_filled(center, 3.5, Color32::WHITE);
                 } else {
                     ui.painter()
@@ -633,12 +626,11 @@ fn save_mode_option_card(
 
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 3.0;
-                    ui.label(
-                        RichText::new(title)
-                            .size(13.0)
-                            .strong()
-                            .color(if selected { Color32::WHITE } else { TEXT_PRIMARY }),
-                    );
+                    ui.label(RichText::new(title).size(13.0).strong().color(if selected {
+                        Color32::WHITE
+                    } else {
+                        TEXT_PRIMARY
+                    }));
                     ui.label(RichText::new(desc).size(11.5).color(TEXT_SECONDARY));
                 });
             });
@@ -950,7 +942,12 @@ pub fn render_shortcuts_modal(app: &mut DocxApp, ctx: &Context) {
                     shortcut_row(ui, "Ctrl + O", "Tambah File Gambar", blue);
                     shortcut_row(ui, "Ctrl + F", "Tambah Folder Gambar", blue);
                     shortcut_row(ui, "Ctrl + Shift + S", "Simpan Proyek (3 Mode)", emerald);
-                    shortcut_row(ui, "Ctrl + L", "Muat Proyek (.adgp / .adgl / Folder)", emerald);
+                    shortcut_row(
+                        ui,
+                        "Ctrl + L",
+                        "Muat Proyek (.adgp / .adgl / Folder)",
+                        emerald,
+                    );
                     shortcut_row(ui, "Ctrl + S", "Buat Dokumen Word (.docx)", blue);
                     shortcut_row(ui, "Ctrl + B", "Pilih Lokasi Simpan (.docx)", blue);
 
@@ -975,19 +972,9 @@ pub fn render_shortcuts_modal(app: &mut DocxApp, ctx: &Context) {
                         "Pilih Gambar (Ctrl/Shift Multi-Pilih)",
                         emerald,
                     );
-                    shortcut_row(
-                        ui,
-                        "Klik Ikon 🔍",
-                        "Pratinjau Zoom Resolusi Penuh",
-                        emerald,
-                    );
+                    shortcut_row(ui, "Klik Ikon 🔍", "Pratinjau Zoom Resolusi Penuh", emerald);
                     shortcut_row(ui, "Esc", "Tutup Pratinjau / Dialog Modal", muted);
-                    shortcut_row(
-                        ui,
-                        "← / →",
-                        "Navigasi Gambar Sebelum / Sesudah",
-                        emerald,
-                    );
+                    shortcut_row(ui, "← / →", "Navigasi Gambar Sebelum / Sesudah", emerald);
 
                     ui.add_space(4.0);
                     ui.separator();
@@ -1005,12 +992,7 @@ pub fn render_shortcuts_modal(app: &mut DocxApp, ctx: &Context) {
                         "Perbesar / Perkecil Ukuran Grid",
                         amber,
                     );
-                    shortcut_row(
-                        ui,
-                        "Ctrl + 1 .. 6",
-                        "Atur 1 s/d 6 Kolom per Baris",
-                        amber,
-                    );
+                    shortcut_row(ui, "Ctrl + 1 .. 6", "Atur 1 s/d 6 Kolom per Baris", amber);
                 });
 
             ui.add_space(12.0);
@@ -1036,7 +1018,12 @@ fn shortcut_row(ui: &mut egui::Ui, key_label: &str, desc: &str, key_color: Color
     ui.horizontal(|ui| {
         ui.add_sized(
             [135.0, 20.0],
-            egui::Label::new(RichText::new(key_label).size(12.0).strong().color(key_color)),
+            egui::Label::new(
+                RichText::new(key_label)
+                    .size(12.0)
+                    .strong()
+                    .color(key_color),
+            ),
         );
         ui.label(RichText::new(desc).size(12.0).color(TEXT_SECONDARY));
     });

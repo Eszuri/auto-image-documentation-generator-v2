@@ -11,14 +11,22 @@ pub fn handle_cli_args(args: &[String]) -> i32 {
         .iter()
         .any(|a| a.eq_ignore_ascii_case("--register-context-menu"))
     {
-        return if registry::register_context_menu() { 0 } else { 1 };
+        return if registry::register_context_menu() {
+            0
+        } else {
+            1
+        };
     }
 
     if args
         .iter()
         .any(|a| a.eq_ignore_ascii_case("--unregister-context-menu"))
     {
-        return if registry::unregister_context_menu() { 0 } else { 1 };
+        return if registry::unregister_context_menu() {
+            0
+        } else {
+            1
+        };
     }
 
     // Coordinate Explorer multi-file right-click BEFORE creating any tray icon

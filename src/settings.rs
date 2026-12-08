@@ -1,7 +1,11 @@
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
@@ -60,49 +64,58 @@ fn settings_file_path() -> PathBuf {
     app_data_dir().join("user_settings.json")
 }
 
-/// Writes `bytes` to `target` atomically with OS buffer flush (`sync_all` / `FlushFileBuffers`),
-/// ensuring sudden power loss (PC anjlok) or forced kill never leaves a 0-byte or half-written file,
-/// and gracefully handles transient Windows AV/indexer locks.
-pub fn atomic_write_file(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = target.parent() {
-        if !parent.as_os_str().is_empty() && !parent.exists() {
-            fs::create_dir_all(parent)?;
+pub fn create_staged_file(target: &Path) -> io::Result<(PathBuf, File)> {
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let name = target
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Nama file tujuan kosong."))?;
+    loop {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let mut staged_name = name.to_os_string();
+        staged_name.push(format!(
+            ".{}.{timestamp:x}-{sequence:x}.tmp",
+            std::process::id()
+        ));
+        let path = target.with_file_name(staged_name);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
         }
     }
-    let tmp_name = format!(
-        "{}.{}.tmp",
-        target
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("state.json"),
-        std::process::id()
-    );
-    let tmp_path = target.with_file_name(tmp_name);
+}
 
-    {
-        let mut file = File::create(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-    }
-
+pub fn commit_staged_file(staged: &Path, target: &Path) -> io::Result<()> {
     for attempt in 0..3 {
-        match fs::rename(&tmp_path, target) {
+        match fs::rename(staged, target) {
             Ok(()) => return Ok(()),
             Err(_) if attempt < 2 => {
                 std::thread::sleep(std::time::Duration::from_millis(8));
             }
-            Err(_) => break,
+            Err(err) => return Err(err),
         }
     }
+    unreachable!()
+}
 
-    // Fallback if Windows Defender / indexer temporarily blocks atomic rename on target
-    let direct_res = (|| -> std::io::Result<()> {
-        let mut f = File::create(target)?;
-        f.write_all(bytes)?;
-        f.sync_all()
+pub fn atomic_write_file(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    let (staged_path, mut file) = create_staged_file(target)?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        commit_staged_file(&staged_path, target)
     })();
-    let _ = fs::remove_file(&tmp_path);
-    direct_res
+    if result.is_err() {
+        let _ = fs::remove_file(&staged_path);
+    }
+    result
 }
 
 pub fn load_settings() -> UserSettings {

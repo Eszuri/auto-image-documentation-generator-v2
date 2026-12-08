@@ -2,6 +2,7 @@ use crate::image_item::{decode_oriented_image, ImageItem};
 use crate::session::{
     is_os_shutdown_requested, register_active_temp_docx, unregister_active_temp_docx,
 };
+use crate::settings::{commit_staged_file, create_staged_file};
 use image::codecs::jpeg::JpegEncoder;
 use image::metadata::Orientation;
 use image::{ImageDecoder, ImageFormat, ImageReader};
@@ -118,42 +119,29 @@ where
         ));
     }
 
-    if let Some(parent) = output_path.parent() {
-        if !parent.as_os_str().is_empty() && !parent.exists() {
-            fs::create_dir_all(parent).map_err(|e| DocxError::Io(e.to_string()))?;
-        }
+    if cancel_flag.load(Ordering::Relaxed) || is_os_shutdown_requested() {
+        return Err(DocxError::Cancelled);
     }
-
-    let tmp_path = output_path.with_extension("docx.tmp");
+    let (tmp_path, file) =
+        create_staged_file(output_path).map_err(|e| DocxError::Io(e.to_string()))?;
     register_active_temp_docx(&tmp_path);
-    let result = write_docx_archive(images, &tmp_path, params, cancel_flag, &mut on_progress);
-
-    match result {
-        Ok(()) => {
-            if output_path.exists() {
-                if let Err(e) = fs::remove_file(output_path) {
-                    let _ = fs::remove_file(&tmp_path);
-                    unregister_active_temp_docx();
-                    return Err(DocxError::Io(format!(
-                        "Gagal menimpa file tujuan (mungkin sedang dibuka di Word): {}",
-                        e
-                    )));
-                }
+    let result =
+        write_docx_archive(images, file, params, cancel_flag, &mut on_progress).and_then(|()| {
+            if cancel_flag.load(Ordering::Relaxed) || is_os_shutdown_requested() {
+                return Err(DocxError::Cancelled);
             }
-            let rename_res =
-                fs::rename(&tmp_path, output_path).map_err(|e| DocxError::Io(e.to_string()));
-            if rename_res.is_err() {
-                let _ = fs::remove_file(&tmp_path);
-            }
-            unregister_active_temp_docx();
-            rename_res
-        }
-        Err(err) => {
-            let _ = fs::remove_file(&tmp_path);
-            unregister_active_temp_docx();
-            Err(err)
-        }
+            commit_staged_file(&tmp_path, output_path).map_err(|e| {
+                DocxError::Io(format!(
+                    "Gagal mengganti file tujuan (mungkin sedang dibuka di Word): {}",
+                    e
+                ))
+            })
+        });
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
     }
+    unregister_active_temp_docx();
+    result
 }
 
 fn inspect_format_and_orientation(path: &Path) -> (Option<ImageFormat>, Orientation) {
@@ -170,7 +158,7 @@ fn inspect_format_and_orientation(path: &Path) -> (Option<ImageFormat>, Orientat
 
 fn write_docx_archive<F>(
     images: &[ImageItem],
-    tmp_path: &Path,
+    file: File,
     params: &DocxParams,
     cancel_flag: &AtomicBool,
     on_progress: &mut F,
@@ -178,14 +166,11 @@ fn write_docx_archive<F>(
 where
     F: FnMut(u8),
 {
-    let file = File::create(tmp_path).map_err(|e| DocxError::Io(e.to_string()))?;
     let writer = BufWriter::with_capacity(256 * 1024, file);
     let mut zip = ZipWriter::new(writer);
 
-    let xml_opts =
-        SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-    let stored_opts =
-        SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let xml_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let stored_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
 
     let target_inches = if params.use_inches {
         params.dimension_value
@@ -363,10 +348,11 @@ where
 
     let mut writer = zip.finish().map_err(|e| DocxError::Io(e.to_string()))?;
     writer.flush().map_err(|e| DocxError::Io(e.to_string()))?;
-    if let Ok(inner_file) = writer.into_inner() {
-        let _ = inner_file.sync_all();
-    }
-    Ok(())
+    writer
+        .into_inner()
+        .map_err(|e| DocxError::Io(e.to_string()))?
+        .sync_all()
+        .map_err(|e| DocxError::Io(e.to_string()))
 }
 
 fn calculate_emus(
