@@ -2204,7 +2204,10 @@ impl DocxApp {
                                     .strong()
                                     .color(TEXT_SECONDARY),
                             );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(ui.available_width(), 32.0),
+                                Layout::right_to_left(Align::Center),
+                                |ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
 
                                 let browse_btn = secondary_button(
