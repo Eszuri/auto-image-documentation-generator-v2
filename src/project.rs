@@ -63,6 +63,7 @@ pub struct ProjectSettingsSnapshot {
     pub preview_columns: usize,
     pub output_path: String,
     pub output_path_customized: bool,
+    pub image_separators: Vec<usize>,
 }
 
 impl Default for ProjectSettingsSnapshot {
@@ -76,6 +77,7 @@ impl Default for ProjectSettingsSnapshot {
             preview_columns: 4,
             output_path: String::new(),
             output_path_customized: false,
+            image_separators: Vec::new(),
         }
     }
 }

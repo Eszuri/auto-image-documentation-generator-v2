@@ -3,7 +3,7 @@ use image::imageops::FilterType;
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageReader};
 use rayon::prelude::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
@@ -14,6 +14,152 @@ pub const FILTER_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "bmp", "webp", "g
 
 const THUMBNAIL_MAX_WIDTH: u32 = 450;
 const FULL_PREVIEW_MAX_DIM: u32 = 3840;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageSeparator {
+    pub id: u64,
+    /// Number of images before this marker.
+    pub position: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SeparatorState {
+    /// Position-sorted markers; equal positions preserve their relative order.
+    pub items: Vec<ImageSeparator>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GridEntry {
+    Image(u64),
+    Separator(u64),
+}
+
+impl SeparatorState {
+    pub fn snapshot(&self) -> Vec<usize> {
+        self.items.iter().map(|item| item.position).collect()
+    }
+
+    pub fn from_saved(
+        positions: &[usize],
+        restored_indices: &[usize],
+        original_count: usize,
+    ) -> Self {
+        let mut restored_indices = restored_indices.to_vec();
+        restored_indices.sort_unstable();
+        let mut positions: Vec<_> = positions
+            .iter()
+            .copied()
+            .filter(|&position| position <= original_count)
+            .map(|position| restored_indices.partition_point(|&index| index < position))
+            .collect();
+        positions.sort();
+        Self {
+            items: positions
+                .into_iter()
+                .enumerate()
+                .map(|(index, position)| ImageSeparator {
+                    id: index as u64 + 1,
+                    position,
+                })
+                .collect(),
+        }
+    }
+
+    pub fn insert(&mut self, position: usize) -> u64 {
+        let id = self
+            .items
+            .iter()
+            .map(|item| item.id)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .expect("separator ID overflow");
+        let index = self.items.partition_point(|item| item.position <= position);
+        self.items.insert(index, ImageSeparator { id, position });
+        id
+    }
+
+    pub fn remove(&mut self, id: u64) -> bool {
+        let previous_len = self.items.len();
+        self.items.retain(|item| item.id != id);
+        self.items.len() != previous_len
+    }
+
+    /// Remap boundaries before the removed images are deleted from the image list.
+    pub fn remove_images(&mut self, images: &[ImageItem], removed: &HashSet<u64>) {
+        let removed_indices: Vec<_> = images
+            .iter()
+            .enumerate()
+            .filter_map(|(index, image)| removed.contains(&image.id).then_some(index))
+            .collect();
+        for item in &mut self.items {
+            item.position -= removed_indices.partition_point(|&index| index < item.position);
+        }
+    }
+
+    pub fn entries(&self, images: &[ImageItem]) -> Vec<GridEntry> {
+        let mut entries = Vec::with_capacity(images.len() + self.items.len());
+        let mut separators = self.items.iter().peekable();
+        for (index, image) in images.iter().enumerate() {
+            while separators.peek().is_some_and(|item| item.position <= index) {
+                entries.push(GridEntry::Separator(separators.next().unwrap().id));
+            }
+            entries.push(GridEntry::Image(image.id));
+        }
+        entries.extend(separators.map(|item| GridEntry::Separator(item.id)));
+        entries
+    }
+
+    pub fn reorder(
+        &mut self,
+        images: &mut Vec<ImageItem>,
+        dragged_ids: &HashSet<u64>,
+        dragged_separator: Option<u64>,
+        target: GridEntry,
+        after: bool,
+    ) -> bool {
+        let original = self.entries(images);
+        let is_dragged = |entry: &GridEntry| match (dragged_separator, *entry) {
+            (Some(dragged), GridEntry::Separator(id)) => dragged == id,
+            (None, GridEntry::Image(id)) => dragged_ids.contains(&id),
+            _ => false,
+        };
+        if is_dragged(&target) || !original.contains(&target) {
+            return false;
+        }
+        let (moving, mut remaining): (Vec<_>, Vec<_>) =
+            original.iter().copied().partition(is_dragged);
+        let expected_count = if dragged_separator.is_some() {
+            1
+        } else {
+            dragged_ids.len()
+        };
+        if moving.is_empty() || moving.len() != expected_count {
+            return false;
+        }
+        let target_index = remaining.iter().position(|&entry| entry == target).unwrap();
+        let insert_index = target_index + usize::from(after);
+        remaining.splice(insert_index..insert_index, moving);
+        if remaining == original {
+            return false;
+        }
+
+        // Rebuild both lists from the same sequence so markers never travel with images.
+        let mut images_by_id: HashMap<_, _> =
+            images.drain(..).map(|image| (image.id, image)).collect();
+        self.items.clear();
+        for entry in remaining {
+            match entry {
+                GridEntry::Image(id) => images.push(images_by_id.remove(&id).unwrap()),
+                GridEntry::Separator(id) => self.items.push(ImageSeparator {
+                    id,
+                    position: images.len(),
+                }),
+            }
+        }
+        true
+    }
+}
 
 #[derive(Clone)]
 pub struct ImageItem {

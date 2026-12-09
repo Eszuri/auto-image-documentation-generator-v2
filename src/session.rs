@@ -1,4 +1,4 @@
-use crate::image_item::ImageItem;
+use crate::image_item::{ImageItem, SeparatorState};
 use crate::settings::{app_data_dir, atomic_write_file};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
@@ -20,6 +20,7 @@ pub struct SessionSnapshot {
     pub selected_paths: Vec<String>,
     pub output_path: String,
     pub output_path_customized: bool,
+    pub image_separators: Vec<usize>,
 }
 
 fn session_file_path() -> PathBuf {
@@ -268,6 +269,7 @@ pub fn build_live_snapshot(
     has_unexported_work: bool,
     output_path: &str,
     output_path_customized: bool,
+    separators: &SeparatorState,
 ) -> SessionSnapshot {
     SessionSnapshot {
         unclean_exit: !images.is_empty(),
@@ -283,5 +285,6 @@ pub fn build_live_snapshot(
             .collect(),
         output_path: output_path.to_owned(),
         output_path_customized,
+        image_separators: separators.snapshot(),
     }
 }

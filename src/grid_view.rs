@@ -1,9 +1,9 @@
 use crate::app::DocxApp;
-use crate::image_item::ImageItem;
+use crate::image_item::{GridEntry, ImageItem, SeparatorState};
 use crate::theme::{
-    ACCENT_BLUE, ACCENT_BLUE_BRIGHT, ACCENT_BLUE_HOVER, ACCENT_BLUE_LIGHT, BG_HEADER, BG_PANEL,
-    BG_SELECTED, BG_SELECTED_HOVER, BORDER_DEFAULT, BORDER_HOVER, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY,
+    ACCENT_BLUE, ACCENT_BLUE_BRIGHT, ACCENT_BLUE_HOVER, ACCENT_BLUE_LIGHT, ACCENT_SKY, BG_HEADER,
+    BG_PANEL, BG_SELECTED, BG_SELECTED_HOVER, BORDER_DEFAULT, BORDER_HOVER, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use egui::containers::scroll_area::{DragScroll, ScrollSource};
 use egui::style::ScrollAnimation;
@@ -21,8 +21,11 @@ pub enum GridAction {
     None,
     OpenPreview(u64),
     SelectionInteracted,
+    AddSeparator(usize),
+    RemoveSeparator(u64),
     CommitBatchDrag {
         initial_snapshot: Vec<ImageItem>,
+        initial_separators: SeparatorState,
         moved_count: usize,
         anchor_name: String,
     },
@@ -44,6 +47,9 @@ pub struct GridDragState {
     pub anchor_name: String,
     pub dragged_ids: HashSet<u64>,
     pub initial_snapshot: Option<Vec<ImageItem>>,
+    pub initial_separators: Option<SeparatorState>,
+    pub pressed_separator_id: Option<u64>,
+    pub last_reorder_target: Option<(GridEntry, bool, Pos2)>,
 }
 
 impl GridDragState {
@@ -57,6 +63,9 @@ impl GridDragState {
         self.anchor_name.clear();
         self.dragged_ids.clear();
         self.initial_snapshot = None;
+        self.initial_separators = None;
+        self.pressed_separator_id = None;
+        self.last_reorder_target = None;
     }
 }
 
@@ -67,10 +76,20 @@ pub fn render_image_grid(
     columns: usize,
     drag: &mut GridDragState,
     input_blocked: bool,
+    separators: &mut SeparatorState,
 ) -> GridRenderResult {
     if input_blocked
-        && (drag.is_dragging || drag.pressed_card_id.is_some() || drag.pressed_zoom_id.is_some())
+        && (drag.is_dragging
+            || drag.pressed_card_id.is_some()
+            || drag.pressed_zoom_id.is_some()
+            || drag.pressed_separator_id.is_some())
     {
+        if let Some(snapshot) = drag.initial_snapshot.take() {
+            *images = snapshot;
+        }
+        if let Some(snapshot) = drag.initial_separators.take() {
+            *separators = snapshot;
+        }
         drag.reset();
     }
 
@@ -116,6 +135,10 @@ pub fn render_image_grid(
     let mut pressed_card_idx: Option<usize> = None;
     let mut released_on_card_id: Option<u64> = None;
     let mut any_card_or_zoom_hovered = false;
+    let mut separator_hit_rects = Vec::new();
+    let mut row_end_rects = Vec::new();
+    let mut pressed_separator_id = None;
+    let mut separator_action = None;
 
     let pointer_pos = if input_blocked {
         None
@@ -141,7 +164,7 @@ pub fn render_image_grid(
             let viewport_clip = ui.clip_rect();
 
             // Immediate non-drifting edge auto-scroll during active drag
-            if drag.is_dragging {
+            if drag.is_dragging && primary_down {
                 if let Some(pos) = pointer_pos {
                     let mut scroll_delta_y = 0.0f32;
                     if pos.x >= viewport_clip.left() - 24.0 && pos.x <= viewport_clip.right() + 24.0
@@ -174,18 +197,58 @@ pub fn render_image_grid(
             }
 
             let total_w = (ui.available_width() - 6.0).max(120.0);
-            let card_width = ((total_w - gap * (cols as f32 - 1.0)) / cols as f32).max(90.0);
+            let card_width = (total_w - gap * (cols as f32 - 1.0)) / cols as f32;
 
             ui.spacing_mut().item_spacing = Vec2::new(gap, gap);
 
             let total_items = images.len();
-            let row_count = total_items.div_ceil(cols);
+            let mut start_idx = 0;
+            let mut separator_iter = separators.items.iter().peekable();
 
-            for row in 0..row_count {
-                ui.horizontal(|ui| {
+            loop {
+                while let Some(separator) = separator_iter.peek().filter(|separator| separator.position == start_idx) {
+                    let separator = *separator;
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, 26.0), Sense::hover());
+                    let handle = Rect::from_min_max(rect.min, Pos2::new(rect.right() - 102.0, rect.bottom()));
+                    separator_hit_rects.push((separator.id, rect));
+                    let hovered = !input_blocked && pointer_pos.is_some_and(|pos| handle.contains(pos) && viewport_clip.contains(pos));
+                    let being_dragged = drag.is_dragging && drag.pressed_separator_id == Some(separator.id);
+                    if hovered {
+                        any_card_or_zoom_hovered = true;
+                        ui.ctx().set_cursor_icon(if drag.is_dragging { CursorIcon::Grabbing } else { CursorIcon::Grab });
+                        if primary_pressed { pressed_separator_id = Some(separator.id); }
+                    }
+                    let color = if hovered || being_dragged { ACCENT_SKY } else { ACCENT_BLUE_BRIGHT.gamma_multiply(0.65) };
+                    ui.painter().line_segment([Pos2::new(rect.left(), rect.center().y), Pos2::new(rect.right(), rect.center().y)], Stroke::new(1.5, color));
+                    let grip = Rect::from_center_size(handle.center(), Vec2::new(42.0, 20.0));
+                    ui.painter().rect_filled(grip, CornerRadius::same(4), BG_PANEL);
+                    ui.painter().text(grip.center(), Align2::CENTER_CENTER, "Geser", FontId::proportional(10.0), color);
+                    ui.interact(handle, Id::unique(("separator_handle", separator.id)), Sense::hover())
+                        .on_hover_text("Geser separator sebelum atau sesudah gambar. Tidak ikut diekspor ke DOCX.");
+                    {
+                        let mut controls = ui.new_child(egui::UiBuilder::new().id_salt(("separator_controls", separator.id)).max_rect(rect));
+                        let add_rect = Rect::from_min_size(Pos2::new(rect.right() - 96.0, rect.top()), Vec2::new(28.0, 26.0));
+                        let remove_rect = Rect::from_min_size(Pos2::new(rect.right() - 62.0, rect.top()), Vec2::new(62.0, 26.0));
+                        controls.add_enabled_ui(!input_blocked && !drag.is_dragging, |ui| {
+                            let add = ui.put(add_rect, egui::Button::new("+"));
+                            let remove = ui.put(remove_rect, egui::Button::new("Hapus"));
+                            any_card_or_zoom_hovered |= add.hovered() || remove.hovered();
+                            if add.on_hover_text("Tambah separator lagi di posisi ini").clicked() {
+                                separator_action = Some(GridAction::AddSeparator(separator.position));
+                            }
+                            if remove.on_hover_text("Hapus separator ini saja").clicked() {
+                                separator_action = Some(GridAction::RemoveSeparator(separator.id));
+                            }
+                        });
+                    }
+                    separator_iter.next();
+                }
+                if start_idx == total_items { break; }
+                let next_separator = separator_iter.peek().map_or(total_items, |separator| separator.position);
+                let end_idx = (start_idx + cols).min(next_separator).min(total_items);
+
+                let row = ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(gap, gap);
-                    let start_idx = row * cols;
-                    let end_idx = (start_idx + cols).min(total_items);
 
                     for (idx, item) in images.iter().enumerate().take(end_idx).skip(start_idx) {
                         let card_id = Id::unique(("img_card", item.id));
@@ -271,14 +334,21 @@ pub fn render_image_grid(
                         }
 
                         if card_hovered && !drag.is_dragging {
-                            card_resp.on_hover_text(
-                                "Geser & lepas (Drag & Drop) untuk mengubah urutan (bisa pilih banyak dengan Ctrl/Shift) | Klik ikon 🔍 untuk pratinjau | Klik untuk memilih",
-                            );
+                            let help = "Geser & lepas (Drag & Drop) untuk mengubah urutan (bisa pilih banyak dengan Ctrl/Shift) | Klik ikon 🔍 untuk pratinjau | Klik untuk memilih";
+                            card_resp.on_hover_text(help);
                         } else if zoom_hovered && !drag.is_dragging {
                             card_resp.on_hover_text("Buka Pratinjau Resolusi Penuh");
                         }
                     }
                 });
+
+                if end_idx - start_idx < cols {
+                    row_end_rects.push((images[end_idx - 1].id, Rect::from_min_max(
+                        Pos2::new(row.response.rect.right(), row.response.rect.top()),
+                        Pos2::new(row.response.rect.left() + total_w, row.response.rect.bottom()),
+                    )));
+                }
+                start_idx = end_idx;
             }
 
             viewport_clip
@@ -303,7 +373,21 @@ pub fn render_image_grid(
         };
     }
 
+    if let Some(action) = separator_action {
+        drag.reset();
+        return GridRenderResult {
+            action,
+            pointer_over_interactive: true,
+        };
+    }
+
     let mut action = GridAction::None;
+    if let Some(id) = pressed_separator_id {
+        drag.reset();
+        drag.press_origin = pointer_pos;
+        drag.pressed_separator_id = Some(id);
+        action = GridAction::SelectionInteracted;
+    }
 
     // 1. Handle press on Zoom Button (must BOTH press and release on the same 🔍 button)
     if let Some(zid) = pressed_zoom_id {
@@ -334,6 +418,7 @@ pub fn render_image_grid(
     // 2. Pointer Down on a Card: setup selection or drag origin
     if let Some(idx) = pressed_card_idx {
         let item_id = images[idx].id;
+        drag.reset();
         drag.press_origin = pointer_pos;
         drag.pressed_card_id = Some(item_id);
         drag.pressed_zoom_id = None;
@@ -365,56 +450,110 @@ pub fn render_image_grid(
 
     // 3. Pointer Move while held: initiate or update Live Batch Drag & Drop
     if primary_down && drag.pressed_zoom_id.is_none() {
-        if let (Some(origin), Some(pressed_id), Some(curr_pos)) =
-            (drag.press_origin, drag.pressed_card_id, pointer_pos)
-        {
+        if let (Some(origin), Some(curr_pos)) = (drag.press_origin, pointer_pos) {
             if !drag.is_dragging && origin.distance(curr_pos) >= DRAG_THRESHOLD {
                 drag.is_dragging = true;
                 drag.deferred_single_select_id = None;
-                drag.anchor_id = Some(pressed_id);
                 drag.initial_snapshot = Some(images.clone());
-
-                let mut sel_ids: HashSet<u64> = images
-                    .iter()
-                    .filter(|i| i.is_selected)
-                    .map(|i| i.id)
-                    .collect();
-                if !sel_ids.contains(&pressed_id) {
-                    for img in images.iter_mut() {
-                        img.is_selected = img.id == pressed_id;
+                drag.initial_separators = Some(separators.clone());
+                if let Some(pressed_id) = drag.pressed_card_id {
+                    drag.anchor_id = Some(pressed_id);
+                    let mut sel_ids: HashSet<u64> = images
+                        .iter()
+                        .filter(|i| i.is_selected)
+                        .map(|i| i.id)
+                        .collect();
+                    if !sel_ids.contains(&pressed_id) {
+                        for img in images.iter_mut() {
+                            img.is_selected = img.id == pressed_id;
+                        }
+                        sel_ids.clear();
+                        sel_ids.insert(pressed_id);
                     }
-                    sel_ids.clear();
-                    sel_ids.insert(pressed_id);
+                    drag.anchor_name = images
+                        .iter()
+                        .find(|i| i.id == pressed_id)
+                        .map(|i| i.file_name.clone())
+                        .unwrap_or_default();
+                    drag.dragged_ids = sel_ids;
+                } else {
+                    drag.anchor_name = "Separator".to_owned();
                 }
-                drag.anchor_name = images
-                    .iter()
-                    .find(|i| i.id == pressed_id)
-                    .map(|i| i.file_name.clone())
-                    .unwrap_or_default();
-                drag.dragged_ids = sel_ids;
             }
 
             if drag.is_dragging {
                 ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-
-                // Only reorder against cards visible inside the scroll viewport after crossing edge deadzone
                 if viewport_clip.contains(curr_pos) {
-                    if let Some(anchor_id) = drag.anchor_id {
-                        if let Some((dest_id, _)) = card_hit_rects.iter().find(|(cid, r)| {
-                            if drag.dragged_ids.contains(cid) {
-                                return false;
+                    // Reflow must not retarget a stationary drag; scrolling still counts as movement.
+                    let content_pos = curr_pos + scroll_out.state.unclamped_offset();
+                    let moved_since_reorder = drag
+                        .last_reorder_target
+                        .is_none_or(|(_, _, pos)| pos.distance(content_pos) >= DRAG_THRESHOLD);
+                    let target = separator_hit_rects
+                        .iter()
+                        .find(|(id, rect)| {
+                            drag.pressed_separator_id != Some(*id) && rect.contains(curr_pos)
+                        })
+                        .map(|(id, rect)| {
+                            (
+                                GridEntry::Separator(*id),
+                                curr_pos.y >= rect.center().y,
+                                *rect,
+                            )
+                        })
+                        .or_else(|| {
+                            card_hit_rects
+                                .iter()
+                                .find(|(id, rect)| {
+                                    !drag.dragged_ids.contains(id)
+                                        && rect.shrink(4.0).contains(curr_pos)
+                                })
+                                .map(|(id, rect)| {
+                                    (GridEntry::Image(*id), curr_pos.x >= rect.center().x, *rect)
+                                })
+                        })
+                        .or_else(|| {
+                            row_end_rects
+                                .iter()
+                                .find(|(id, rect)| {
+                                    !drag.dragged_ids.contains(id) && rect.contains(curr_pos)
+                                })
+                                .map(|(id, rect)| (GridEntry::Image(*id), true, *rect))
+                        });
+                    if let Some((entry, after, rect)) = target {
+                        let (a, b) = match entry {
+                            GridEntry::Separator(_) => {
+                                let y = if after { rect.bottom() } else { rect.top() };
+                                (Pos2::new(rect.left(), y), Pos2::new(rect.right(), y))
                             }
-                            let pad_x = (r.width() * 0.12).min(24.0);
-                            let pad_y = (r.height() * 0.12).min(36.0);
-                            r.shrink2(Vec2::new(pad_x, pad_y)).contains(curr_pos)
-                        }) {
-                            if live_reorder_batch(images, &drag.dragged_ids, anchor_id, *dest_id) {
-                                ui.ctx().request_repaint();
+                            GridEntry::Image(_) => {
+                                let x = if after { rect.right() } else { rect.left() };
+                                (Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom()))
                             }
+                        };
+                        ui.painter()
+                            .with_clip_rect(viewport_clip)
+                            .line_segment([a, b], Stroke::new(3.0, ACCENT_SKY));
+                        if moved_since_reorder
+                            && drag
+                                .last_reorder_target
+                                .map(|(entry, after, _)| (entry, after))
+                                != Some((entry, after))
+                            && separators.reorder(
+                                images,
+                                &drag.dragged_ids,
+                                drag.pressed_separator_id,
+                                entry,
+                                after,
+                            )
+                        {
+                            drag.last_reorder_target = Some((entry, after, content_pos));
+                            ui.ctx().request_repaint();
                         }
+                    } else if moved_since_reorder {
+                        drag.last_reorder_target = None;
                     }
                 }
-
                 paint_drag_cursor_badge(
                     ui.ctx(),
                     curr_pos,
@@ -428,7 +567,9 @@ pub fn render_image_grid(
     // 4. Pointer Released: commit batch drag or finish deferred click selection
     if primary_released {
         if drag.is_dragging {
-            if let Some(initial_snapshot) = drag.initial_snapshot.take() {
+            if let (Some(initial_snapshot), Some(initial_separators)) =
+                (drag.initial_snapshot.take(), drag.initial_separators.take())
+            {
                 let moved_count = drag.dragged_ids.len();
                 let anchor_name = drag.anchor_name.clone();
                 for img in images.iter_mut() {
@@ -438,6 +579,7 @@ pub fn render_image_grid(
                 }
                 action = GridAction::CommitBatchDrag {
                     initial_snapshot,
+                    initial_separators,
                     moved_count,
                     anchor_name,
                 };
@@ -473,52 +615,6 @@ fn apply_shift_range_selection(
     for (i, img) in images.iter_mut().enumerate() {
         img.is_selected = i >= lo && i <= hi;
     }
-}
-
-fn live_reorder_batch(
-    images: &mut Vec<ImageItem>,
-    dragged_ids: &HashSet<u64>,
-    anchor_id: u64,
-    dest_id: u64,
-) -> bool {
-    if dragged_ids.is_empty() || dragged_ids.contains(&dest_id) {
-        return false;
-    }
-
-    let Some(anchor_idx) = images.iter().position(|i| i.id == anchor_id) else {
-        return false;
-    };
-    let Some(dest_idx) = images.iter().position(|i| i.id == dest_id) else {
-        return false;
-    };
-    let before_ids: Vec<u64> = images.iter().map(|i| i.id).collect();
-    let moving_down = dest_idx > anchor_idx;
-
-    let mut ordered_dragged = Vec::with_capacity(dragged_ids.len());
-    let mut remaining = Vec::with_capacity(images.len());
-
-    for item in images.drain(..) {
-        if dragged_ids.contains(&item.id) {
-            ordered_dragged.push(item);
-        } else {
-            remaining.push(item);
-        }
-    }
-
-    if let Some(dest_in_rem) = remaining.iter().position(|i| i.id == dest_id) {
-        let insert_idx = if moving_down {
-            dest_in_rem + 1
-        } else {
-            dest_in_rem
-        };
-        remaining.splice(insert_idx..insert_idx, ordered_dragged);
-    } else {
-        remaining.extend(ordered_dragged);
-    }
-
-    let changed = remaining.iter().map(|i| i.id).ne(before_ids);
-    *images = remaining;
-    changed
 }
 
 fn paint_card(

@@ -575,7 +575,8 @@ pub fn render_app_dialog(app: &mut DocxApp, ctx: &Context) {
         reveal_in_explorer(&target);
     }
 
-    if dismiss || modal_resp.should_close() {
+    let should_close = modal_resp.should_close();
+    if dismiss || should_close {
         app.active_dialog = None;
     }
 

@@ -2,7 +2,7 @@ use crate::docx::{generate_docx, DimensionMode, DocxError, DocxParams, LayoutMod
 use crate::grid_view::{render_image_grid, GridAction, GridDragState};
 use crate::image_item::{
     canonical_dedup_key, collect_image_paths, load_full_preview_image, spawn_thumbnail_jobs,
-    ImageItem, FILTER_EXTENSIONS,
+    ImageItem, SeparatorState, FILTER_EXTENSIONS,
 };
 use crate::modals::{
     render_app_dialog, render_preview_modal, render_shortcuts_modal, AppDialog, DialogLevel,
@@ -53,13 +53,20 @@ enum FileDialogOutcome {
     Cancelled,
 }
 
+#[derive(Clone)]
+struct EditSnapshot {
+    images: Vec<ImageItem>,
+    separators: SeparatorState,
+}
+
 pub struct DocxApp {
     pub images: Vec<ImageItem>,
     next_id: u64,
     pub last_selected_id: Option<u64>,
+    separators: SeparatorState,
 
-    undo_stack: VecDeque<Vec<ImageItem>>,
-    redo_stack: Vec<Vec<ImageItem>>,
+    undo_stack: VecDeque<EditSnapshot>,
+    redo_stack: Vec<EditSnapshot>,
     thumbnail_cache: HashMap<u64, TextureHandle>,
 
     thumb_tx: Sender<(u64, ColorImage)>,
@@ -128,6 +135,7 @@ impl DocxApp {
             images: Vec::new(),
             next_id: 1,
             last_selected_id: None,
+            separators: SeparatorState::default(),
             undo_stack: VecDeque::with_capacity(MAX_UNDO_STEPS),
             redo_stack: Vec::new(),
             thumbnail_cache: HashMap::new(),
@@ -177,16 +185,14 @@ impl DocxApp {
     }
 
     fn check_previous_session_on_startup(&mut self, ctx: &egui::Context) {
-        let Some(mut snap) = load_session_snapshot() else {
+        let Some(snap) = load_session_snapshot() else {
             return;
         };
 
-        snap.image_paths.retain(|p| {
+        if !snap.image_paths.iter().any(|p| {
             let path = Path::new(p);
             crate::image_item::is_supported_image(path) && path.is_file()
-        });
-
-        if snap.image_paths.is_empty() {
+        }) {
             clear_session_snapshot();
             return;
         }
@@ -215,7 +221,7 @@ impl DocxApp {
         if self.is_processing {
             return 0;
         }
-        let prev_images = self.images.clone();
+        let previous = self.edit_snapshot();
         let selected_keys: HashSet<String> = snap
             .selected_paths
             .iter()
@@ -226,8 +232,9 @@ impl DocxApp {
         let mut restored = Vec::with_capacity(snap.image_paths.len());
         let mut jobs = Vec::new();
         let mut seen = HashSet::new();
+        let mut restored_indices = Vec::new();
 
-        for raw in &snap.image_paths {
+        for (index, raw) in snap.image_paths.iter().enumerate() {
             let path = PathBuf::from(raw);
             if !path.is_file() || !crate::image_item::is_supported_image(&path) {
                 continue;
@@ -245,6 +252,7 @@ impl DocxApp {
                 item.is_selected = selected_keys.contains(&key);
                 jobs.push((id, path));
                 restored.push(item);
+                restored_indices.push(index);
             }
         }
 
@@ -257,12 +265,18 @@ impl DocxApp {
             if self.undo_stack.len() >= MAX_UNDO_STEPS {
                 self.undo_stack.pop_front();
             }
-            self.undo_stack.push_back(prev_images);
+            self.undo_stack.push_back(previous);
             self.redo_stack.clear();
         }
 
         let restored_count = restored.len();
         self.images = restored;
+        self.separators = SeparatorState::from_saved(
+            &snap.image_separators,
+            &restored_indices,
+            snap.image_paths.len(),
+        );
+        self.grid_drag.reset();
         self.last_selected_id = self.images.iter().find(|i| i.is_selected).map(|i| i.id);
         if !snap.output_path.trim().is_empty() {
             self.output_path = snap.output_path.clone();
@@ -289,6 +303,7 @@ impl DocxApp {
             self.has_unexported_work,
             &self.output_path,
             self.output_path_customized,
+            &self.separators,
         );
         save_session_snapshot(&snap);
     }
@@ -349,6 +364,7 @@ impl DocxApp {
             preview_columns: self.preview_columns,
             output_path: self.output_path.clone(),
             output_path_customized: self.output_path_customized,
+            image_separators: self.separators.snapshot(),
         }
     }
 
@@ -557,6 +573,7 @@ impl DocxApp {
         // Build ordered ImageItem list while preserving original display names & capture timestamps
         let mut loaded = Vec::with_capacity(data.loaded_items.len());
         let mut jobs = Vec::with_capacity(data.loaded_items.len());
+        let mut restored_indices = Vec::new();
 
         for (disk_path, entry) in data.loaded_items {
             let id = self.next_id;
@@ -571,11 +588,18 @@ impl DocxApp {
                 item.is_selected = entry.is_selected;
                 jobs.push((id, disk_path));
                 loaded.push(item);
+                restored_indices.push(entry.order_index);
             }
         }
 
         let loaded_count = loaded.len();
         self.images = loaded;
+        self.separators = SeparatorState::from_saved(
+            &data.settings.image_separators,
+            &restored_indices,
+            data.total_saved_count,
+        );
+        self.grid_drag.reset();
         self.last_selected_id = self.images.iter().find(|i| i.is_selected).map(|i| i.id);
         self.recoverable_session = None;
         self.has_unexported_work = !self.images.is_empty();
@@ -713,6 +737,13 @@ impl DocxApp {
         }
     }
 
+    fn edit_snapshot(&self) -> EditSnapshot {
+        EditSnapshot {
+            images: self.images.clone(),
+            separators: self.separators.clone(),
+        }
+    }
+
     pub fn save_state_for_undo(&mut self) {
         if self.is_processing {
             return;
@@ -720,16 +751,25 @@ impl DocxApp {
         if self.undo_stack.len() >= MAX_UNDO_STEPS {
             self.undo_stack.pop_front();
         }
-        self.undo_stack.push_back(self.images.clone());
+        self.undo_stack.push_back(self.edit_snapshot());
         self.redo_stack.clear();
         self.prune_unused_textures();
     }
 
     pub fn push_explicit_undo_snapshot(&mut self, snapshot: Vec<ImageItem>) -> bool {
+        self.push_edit_undo_snapshot(snapshot, self.separators.clone())
+    }
+
+    fn push_edit_undo_snapshot(
+        &mut self,
+        snapshot: Vec<ImageItem>,
+        separators: SeparatorState,
+    ) -> bool {
         if self.is_processing {
             return false;
         }
-        let unchanged = snapshot.len() == self.images.len()
+        let unchanged = separators == self.separators
+            && snapshot.len() == self.images.len()
             && snapshot
                 .iter()
                 .zip(self.images.iter())
@@ -740,7 +780,10 @@ impl DocxApp {
         if self.undo_stack.len() >= MAX_UNDO_STEPS {
             self.undo_stack.pop_front();
         }
-        self.undo_stack.push_back(snapshot);
+        self.undo_stack.push_back(EditSnapshot {
+            images: snapshot,
+            separators,
+        });
         self.redo_stack.clear();
         self.prune_unused_textures();
         true
@@ -765,12 +808,12 @@ impl DocxApp {
             live_ids.insert(item.id);
         }
         for snap in &self.undo_stack {
-            for item in snap {
+            for item in &snap.images {
                 live_ids.insert(item.id);
             }
         }
         for snap in &self.redo_stack {
-            for item in snap {
+            for item in &snap.images {
                 live_ids.insert(item.id);
             }
         }
@@ -784,8 +827,10 @@ impl DocxApp {
         let Some(prev) = self.undo_stack.pop_back() else {
             return;
         };
-        self.redo_stack.push(self.images.clone());
-        self.images = prev;
+        self.redo_stack.push(self.edit_snapshot());
+        self.images = prev.images;
+        self.separators = prev.separators;
+        self.grid_drag.reset();
         self.has_unexported_work = !self.images.is_empty();
         self.hydrate_thumbnails();
         self.sync_last_selected_after_restore();
@@ -803,13 +848,47 @@ impl DocxApp {
         if self.undo_stack.len() >= MAX_UNDO_STEPS {
             self.undo_stack.pop_front();
         }
-        self.undo_stack.push_back(self.images.clone());
-        self.images = next;
+        self.undo_stack.push_back(self.edit_snapshot());
+        self.images = next.images;
+        self.separators = next.separators;
+        self.grid_drag.reset();
         self.has_unexported_work = !self.images.is_empty();
         self.hydrate_thumbnails();
         self.sync_last_selected_after_restore();
         self.persist_live_session();
         self.status_text = "Ulangi tindakan (Redo) berhasil.".to_string();
+    }
+
+    fn add_separator(&mut self, position: usize) {
+        if self.is_processing || self.file_dialog_rx.is_some() || position > self.images.len() {
+            return;
+        }
+        self.save_state_for_undo();
+        self.grid_drag.reset();
+        self.separators.insert(position);
+        self.has_unexported_work = true;
+        self.persist_live_session();
+        self.status_text =
+            "Separator ditambahkan. Urutan gambar dan format DOCX tidak berubah.".to_owned();
+    }
+
+    fn remove_separator(&mut self, id: u64) {
+        if self.is_processing
+            || self.file_dialog_rx.is_some()
+            || !self
+                .separators
+                .items
+                .iter()
+                .any(|separator| separator.id == id)
+        {
+            return;
+        }
+        self.save_state_for_undo();
+        self.grid_drag.reset();
+        self.separators.remove(id);
+        self.has_unexported_work = true;
+        self.persist_live_session();
+        self.status_text = "Separator dihapus tanpa menghapus atau memindahkan gambar.".to_owned();
     }
 
     fn sync_last_selected_after_restore(&mut self) {
@@ -1010,7 +1089,17 @@ impl DocxApp {
         let first_idx = selected_indices[0];
         let removed_count = selected_indices.len();
 
+        let removed = self
+            .images
+            .iter()
+            .filter(|image| image.is_selected)
+            .map(|image| image.id)
+            .collect();
+        self.separators.remove_images(&self.images, &removed);
         self.images.retain(|item| !item.is_selected);
+        if self.images.is_empty() {
+            self.separators.items.clear();
+        }
 
         if !self.images.is_empty() {
             let next_idx = first_idx.min(self.images.len() - 1);
@@ -1040,6 +1129,7 @@ impl DocxApp {
         }
         self.save_state_for_undo();
         self.images.clear();
+        self.separators.items.clear();
         self.last_selected_id = None;
         self.output_path_customized = false;
         self.has_unexported_work = false;
@@ -1382,7 +1472,7 @@ impl DocxApp {
         }
         // Retained generations keep history valid; only repair references to missing originals.
         for snapshot in self.undo_stack.iter_mut().chain(self.redo_stack.iter_mut()) {
-            for item in snapshot {
+            for item in &mut snapshot.images {
                 if let Some((old_path, new_path)) = missing_relocations.get(&item.id) {
                     if item.file_path == *old_path {
                         item.file_path = new_path.clone();
@@ -1586,6 +1676,7 @@ impl DocxApp {
         if !dropped_paths.is_empty()
             && self.active_dialog.is_none()
             && self.file_dialog_rx.is_none()
+            && !Popup::is_any_open(ctx)
             && !self.is_processing
         {
             if let Some(proj_target) = dropped_paths.iter().find_map(|p| detect_project_target(p)) {
@@ -1595,7 +1686,11 @@ impl DocxApp {
             self.add_image_paths(dropped_paths, ctx);
         }
 
-        if self.active_dialog.is_some() || self.file_dialog_rx.is_some() {
+        if self.active_dialog.is_some()
+            || self.file_dialog_rx.is_some()
+            || Popup::is_any_open(ctx)
+            || self.grid_drag.is_dragging
+        {
             return;
         }
 
@@ -2331,6 +2426,42 @@ impl DocxApp {
             });
     }
 
+    fn render_separator_controls(&mut self, ui: &mut Ui, hit_interactive: &mut bool) {
+        let enabled = !self.is_processing
+            && self.file_dialog_rx.is_none()
+            && self.active_dialog.is_none()
+            && self.preview_modal_id.is_none()
+            && !self.is_shortcuts_open
+            && !self.grid_drag.is_dragging;
+        let selected: Vec<usize> = self
+            .images
+            .iter()
+            .enumerate()
+            .filter_map(|(index, image)| image.is_selected.then_some(index))
+            .collect();
+        ui.horizontal_wrapped(|ui| {
+            let add = secondary_button(ui, "add_separator", "Tambah Separator",
+                Vec2::new(0.0, 30.0), enabled && !self.images.is_empty(), Some(ACCENT_SKY))
+                .on_hover_text("Tambah setelah gambar terpilih terakhir; tanpa pilihan, tambah di akhir. Bisa ditambahkan berulang kali.");
+            mark_interactive(&add, hit_interactive);
+            if add.clicked() {
+                self.add_separator(selected.last().map_or(self.images.len(), |index| index + 1));
+            }
+            let before = secondary_button(ui, "add_separator_before", "Sebelum Pilihan",
+                Vec2::new(0.0, 30.0), enabled && !selected.is_empty(), None)
+                .on_hover_text("Tambah separator sebelum gambar terpilih pertama");
+            mark_interactive(&before, hit_interactive);
+            if before.clicked() {
+                self.add_separator(selected[0]);
+            }
+            ui.label(RichText::new(format!("{} separator · {} terpilih", self.separators.items.len(), selected.len()))
+                .small().color(TEXT_MUTED));
+        });
+        ui.label(RichText::new("Geser garis untuk memindahkan separator; klik Hapus pada garis untuk menghapusnya.")
+            .small().color(TEXT_MUTED));
+        ui.add_space(6.0);
+    }
+
     fn render_main_area(&mut self, ui: &mut Ui, input_blocked: bool, hit_interactive: &mut bool) {
         let ctx = ui.ctx().clone();
         let busy = self.file_dialog_rx.is_some() || self.is_processing;
@@ -2349,11 +2480,12 @@ impl DocxApp {
             .show(ui, |ui| {
                 let has_selection = self.images.iter().any(|i| i.is_selected);
                 let has_items = !self.images.is_empty();
-                let can_sort = self.images.len() >= 2 && !busy;
-                let can_move_up = !busy
+                let can_reorder = !busy;
+                let can_sort = self.images.len() >= 2 && can_reorder;
+                let can_move_up = can_reorder
                     && has_selection
                     && !self.images.first().map(|i| i.is_selected).unwrap_or(false);
-                let can_move_down = !busy
+                let can_move_down = can_reorder
                     && has_selection
                     && !self.images.last().map(|i| i.is_selected).unwrap_or(false);
 
@@ -2547,6 +2679,8 @@ impl DocxApp {
 
                 ui.add_space(8.0);
 
+                self.render_separator_controls(ui, hit_interactive);
+
                 // Optional Recovery Banner if previous session was closed before exporting
                 if let Some(snap) = self.recoverable_session.clone() {
                     let mut do_restore = false;
@@ -2621,13 +2755,16 @@ impl DocxApp {
                             (avail.y - 18.0).max(100.0),
                         ));
 
+                        let blocked = input_blocked || self.is_processing || self.active_dialog.is_some()
+                            || Popup::is_any_open(&ctx);
                         let grid_res = render_image_grid(
                             ui,
                             &mut self.images,
                             &mut self.last_selected_id,
                             self.preview_columns,
                             &mut self.grid_drag,
-                            input_blocked || self.is_processing,
+                            blocked,
+                            &mut self.separators,
                         );
 
                         if grid_res.pointer_over_interactive {
@@ -2644,16 +2781,21 @@ impl DocxApp {
                                 Self::surrender_focused_input(&ctx);
                                 self.open_preview_modal(id, &ctx);
                             }
+                            GridAction::AddSeparator(position) => self.add_separator(position),
+                            GridAction::RemoveSeparator(id) => self.remove_separator(id),
                             GridAction::CommitBatchDrag {
                                 initial_snapshot,
+                                initial_separators,
                                 moved_count,
                                 anchor_name,
                             } => {
                                 Self::surrender_focused_input(&ctx);
-                                if self.push_explicit_undo_snapshot(initial_snapshot) {
+                                if self.push_edit_undo_snapshot(initial_snapshot, initial_separators) {
                                     self.has_unexported_work = true;
                                     self.persist_live_session();
-                                    self.status_text = if moved_count > 1 {
+                                    self.status_text = if moved_count == 0 {
+                                        "Separator dipindahkan. Urutan gambar dan format DOCX tidak berubah.".to_owned()
+                                    } else if moved_count > 1 {
                                         format!(
                                             "Urutan {} gambar berhasil dipindahkan.",
                                             moved_count
@@ -2780,6 +2922,7 @@ impl eframe::App for DocxApp {
                 true,
                 &self.output_path,
                 self.output_path_customized,
+                &self.separators,
             );
             snap.unclean_exit = is_os_shutdown_requested();
             save_session_snapshot(&snap);
