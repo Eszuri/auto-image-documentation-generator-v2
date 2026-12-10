@@ -9,9 +9,9 @@ use crate::modals::{
 };
 use crate::project::{
     detect_project_target, format_compression_report, load_project, project_cache_root,
-    save_project, unix_ms_to_system_time, LoadedProjectData, ProjectError, ProjectSaveMode,
-    ProjectSettingsSnapshot, SaveProjectSummary, EXT_COMPRESSED, EXT_FOLDER_CONFIG,
-    EXT_LIGHTWEIGHT, FOLDER_CONFIG_FILENAME,
+    project_save_target, save_project, unix_ms_to_system_time, LoadedProjectData, ProjectError,
+    ProjectSaveMode, ProjectSettingsSnapshot, SaveProjectSummary, EXT_COMPRESSED,
+    EXT_FOLDER_CONFIG, EXT_LIGHTWEIGHT, FOLDER_CONFIG_FILENAME,
 };
 use crate::registry;
 use crate::session::{
@@ -57,6 +57,15 @@ enum FileDialogOutcome {
 struct EditSnapshot {
     images: Vec<ImageItem>,
     separators: SeparatorState,
+}
+
+#[derive(Clone)]
+pub enum PendingSave {
+    Docx(PathBuf),
+    Project {
+        mode: ProjectSaveMode,
+        path: PathBuf,
+    },
 }
 
 pub struct DocxApp {
@@ -467,6 +476,45 @@ impl DocxApp {
             let _ = tx.send(outcome);
             ctx_clone.request_repaint();
         });
+    }
+
+    fn request_save_project(
+        &mut self,
+        mode: ProjectSaveMode,
+        target_path: PathBuf,
+        ctx: &egui::Context,
+    ) {
+        if self.is_processing || self.images.is_empty() {
+            return;
+        }
+        let target = project_save_target(mode, &target_path);
+        let existing_path = if mode == ProjectSaveMode::FullFolder {
+            target.is_dir().then(|| target.clone())
+        } else {
+            target.is_file().then(|| target.clone())
+        };
+        if let Some(existing_path) = existing_path {
+            self.active_dialog = Some(AppDialog::ConfirmOverwrite {
+                save: PendingSave::Project {
+                    mode,
+                    path: target_path,
+                },
+                existing_path,
+            });
+            return;
+        }
+        self.start_save_project(mode, target_path, ctx);
+    }
+
+    pub fn confirm_overwrite(&mut self, save: PendingSave, ctx: &egui::Context) {
+        self.active_dialog = None;
+        match save {
+            PendingSave::Docx(path) => {
+                self.output_path = path.to_string_lossy().into_owned();
+                self.start_generate_docx_confirmed(ctx);
+            }
+            PendingSave::Project { mode, path } => self.start_save_project(mode, path, ctx),
+        }
     }
 
     fn start_save_project(
@@ -1339,6 +1387,21 @@ impl DocxApp {
         }
         self.persist_settings();
 
+        if out_path.is_file() {
+            self.active_dialog = Some(AppDialog::ConfirmOverwrite {
+                save: PendingSave::Docx(out_path.clone()),
+                existing_path: out_path,
+            });
+            return;
+        }
+        self.start_generate_docx_confirmed(ctx);
+    }
+
+    fn start_generate_docx_confirmed(&mut self, ctx: &egui::Context) {
+        if self.is_processing || self.file_dialog_rx.is_some() || self.images.is_empty() {
+            return;
+        }
+        let out_path = PathBuf::from(self.output_path.trim());
         self.is_processing = true;
         self.progress_pct.store(0, Ordering::Relaxed);
         self.cancel_flag.store(false, Ordering::Relaxed);
@@ -1542,7 +1605,7 @@ impl DocxApp {
                         self.persist_live_session();
                     }
                     FileDialogOutcome::SaveProject { mode, path } => {
-                        self.start_save_project(mode, path, ctx);
+                        self.request_save_project(mode, path, ctx);
                     }
                     FileDialogOutcome::LoadProject(path) => {
                         self.start_load_project(path, ctx);

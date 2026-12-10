@@ -540,6 +540,51 @@ fn add_blob_size(total: u64, data_len: u64) -> Result<u64, ProjectError> {
         })
 }
 
+pub fn project_save_target(mode: ProjectSaveMode, target_path: &Path) -> PathBuf {
+    match mode {
+        ProjectSaveMode::Lightweight => {
+            let mut path = target_path.to_path_buf();
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| !e.eq_ignore_ascii_case(EXT_LIGHTWEIGHT))
+                .unwrap_or(true)
+            {
+                path.set_extension(EXT_LIGHTWEIGHT);
+            }
+            path
+        }
+        ProjectSaveMode::FullFolder => {
+            if target_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| {
+                    e.eq_ignore_ascii_case(EXT_FOLDER_CONFIG)
+                        || e.eq_ignore_ascii_case(EXT_LIGHTWEIGHT)
+                        || e.eq_ignore_ascii_case(EXT_COMPRESSED)
+                })
+                .unwrap_or(false)
+            {
+                target_path.with_extension("")
+            } else {
+                target_path.to_path_buf()
+            }
+        }
+        ProjectSaveMode::FullCompressed => {
+            let mut path = target_path.to_path_buf();
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| !e.eq_ignore_ascii_case(EXT_COMPRESSED))
+                .unwrap_or(true)
+            {
+                path.set_extension(EXT_COMPRESSED);
+            }
+            path
+        }
+    }
+}
+
 pub fn save_project<F>(
     mode: ProjectSaveMode,
     target_path: &Path,
@@ -585,15 +630,7 @@ fn save_lightweight_project<F>(
 where
     F: FnMut(u8),
 {
-    let mut final_path = target_path.to_path_buf();
-    if final_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| !e.eq_ignore_ascii_case(EXT_LIGHTWEIGHT))
-        .unwrap_or(true)
-    {
-        final_path.set_extension(EXT_LIGHTWEIGHT);
-    }
+    let final_path = project_save_target(ProjectSaveMode::Lightweight, target_path);
 
     let mut original_bytes = 0u64;
     let mut entries = Vec::with_capacity(images.len());
@@ -648,21 +685,7 @@ fn save_full_folder_project<F>(
 where
     F: FnMut(u8),
 {
-    // If user typed `NamaProyek.adgc` or `NamaProyek`, ensure we create a clean dedicated folder
-    let project_dir = if target_dir_raw
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| {
-            e.eq_ignore_ascii_case(EXT_FOLDER_CONFIG)
-                || e.eq_ignore_ascii_case(EXT_LIGHTWEIGHT)
-                || e.eq_ignore_ascii_case(EXT_COMPRESSED)
-        })
-        .unwrap_or(false)
-    {
-        target_dir_raw.with_extension("")
-    } else {
-        target_dir_raw.to_path_buf()
-    };
+    let project_dir = project_save_target(ProjectSaveMode::FullFolder, target_dir_raw);
 
     check_cancel(cancel_flag)?;
     let mut generation = OwnedDirectory::create(&project_dir.join("images"), "gen")?;
@@ -900,15 +923,7 @@ fn save_compressed_archive_project<F>(
 where
     F: FnMut(u8) + Send,
 {
-    let mut final_path = target_path_raw.to_path_buf();
-    if final_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| !e.eq_ignore_ascii_case(EXT_COMPRESSED))
-        .unwrap_or(true)
-    {
-        final_path.set_extension(EXT_COMPRESSED);
-    }
+    let final_path = project_save_target(ProjectSaveMode::FullCompressed, target_path_raw);
 
     check_cancel(cancel_flag)?;
     let spool = OwnedDirectory::create(&project_cache_root(), "proj")?;

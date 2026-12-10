@@ -1,4 +1,4 @@
-use crate::app::DocxApp;
+use crate::app::{DocxApp, PendingSave};
 use crate::project::{
     format_compression_report, MissingProjectEntry, ProjectSaveMode, SaveProjectSummary,
 };
@@ -44,6 +44,10 @@ pub enum AppDialog {
         copied_feedback: bool,
     },
     ConfirmCloseWhileProcessing,
+    ConfirmOverwrite {
+        save: PendingSave,
+        existing_path: PathBuf,
+    },
 }
 
 fn modal_card_frame() -> Frame {
@@ -69,6 +73,7 @@ pub fn render_app_dialog(app: &mut DocxApp, ctx: &Context) {
     let mut dismiss = false;
     let mut open_explorer_target: Option<PathBuf> = None;
     let mut confirm_abort_and_close = false;
+    let mut confirm_overwrite: Option<PendingSave> = None;
     let mut proceed_save_mode: Option<ProjectSaveMode> = None;
     let mut reload_project_target: Option<PathBuf> = None;
     let mut mark_copied_feedback = false;
@@ -503,6 +508,80 @@ pub fn render_app_dialog(app: &mut DocxApp, ctx: &Context) {
                     }
                 });
             }
+            AppDialog::ConfirmOverwrite {
+                save,
+                existing_path,
+            } => {
+                let max_w = 475.0f32.min(ctx.content_rect().width() - 48.0).max(280.0);
+                ui.set_width(max_w);
+                ui.label(
+                    RichText::new("⚠ File Sudah Ada")
+                        .size(16.0)
+                        .strong()
+                        .color(Color32::from_rgb(0xFB, 0xBF, 0x24)),
+                );
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new(
+                        "Lokasi berikut sudah berisi file atau folder proyek. Melanjutkan akan menggantinya:",
+                    )
+                    .size(13.0)
+                    .color(TEXT_PRIMARY),
+                );
+                ui.add_space(8.0);
+                Frame::new()
+                    .fill(BG_HEADER)
+                    .stroke(Stroke::new(1.0, BORDER_DEFAULT))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(existing_path.to_string_lossy())
+                                .size(12.0)
+                                .color(ACCENT_SKY),
+                        );
+                    });
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new(
+                        "Pilih Batal untuk mempertahankan yang sudah ada, lalu gunakan nama atau lokasi lain.",
+                    )
+                    .size(12.0)
+                    .color(TEXT_SECONDARY),
+                );
+                ui.add_space(18.0);
+                ui.horizontal(|ui| {
+                    let half_w = ((ui.available_width() - 8.0) * 0.5).max(110.0);
+                    if secondary_button(
+                        ui,
+                        "btn_overwrite_cancel",
+                        "Batal",
+                        Vec2::new(half_w, 36.0),
+                        true,
+                        None,
+                    )
+                    .clicked()
+                        || enter_pressed
+                    {
+                        dismiss = true;
+                    }
+                    if primary_button(
+                        ui,
+                        "btn_overwrite_replace",
+                        "Ganti",
+                        Vec2::new(half_w, 36.0),
+                        true,
+                    )
+                    .clicked()
+                    {
+                        confirm_overwrite = Some(save.clone());
+                        dismiss = true;
+                    }
+                });
+            }
             AppDialog::ConfirmCloseWhileProcessing => {
                 let max_w = 435.0f32.min(ctx.content_rect().width() - 48.0).max(260.0);
                 ui.set_width(max_w);
@@ -580,7 +659,9 @@ pub fn render_app_dialog(app: &mut DocxApp, ctx: &Context) {
         app.active_dialog = None;
     }
 
-    if let Some(mode) = proceed_save_mode {
+    if let Some(save) = confirm_overwrite {
+        app.confirm_overwrite(save, ctx);
+    } else if let Some(mode) = proceed_save_mode {
         app.prompt_save_project_destination(mode, ctx);
     } else if let Some(proj_path) = reload_project_target {
         app.start_load_project(proj_path, ctx);
