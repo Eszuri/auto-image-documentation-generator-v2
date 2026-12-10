@@ -55,8 +55,15 @@ impl TrayNotifier {
 pub fn reveal_in_explorer(file_path: &Path) {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+
+        let target = if file_path.is_dir() {
+            format!("\"{}\"", file_path.to_string_lossy())
+        } else {
+            format!("/select,\"{}\"", file_path.to_string_lossy())
+        };
         let _ = std::process::Command::new("explorer.exe")
-            .arg(format!("/select,\"{}\"", file_path.to_string_lossy()))
+            .raw_arg(target)
             .spawn();
     }
     #[cfg(not(windows))]
